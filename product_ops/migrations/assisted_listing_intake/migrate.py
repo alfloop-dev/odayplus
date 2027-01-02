@@ -64,6 +64,22 @@ ALLOWED_CANDIDATE_STATUS_MAP: dict[str, str] = {
     "new": "NEW",
     "NEW": "NEW",
 }
+MATCH_OUTCOMES = {"NEW", "EXACT_DUPLICATE", "REVISION", "POSSIBLE_MATCH", "QUARANTINED"}
+UNDECIDED_MATCH_OUTCOMES = {"POSSIBLE_MATCH", "QUARANTINED"}
+WITHDRAWN_MATCH_STATUSES = {"REJECTED", "FAILED", "REVERSAL_PENDING", "REVERSED"}
+# Relay and custody bookkeeping changes after creation without changing what the
+# migration recorded. Every other column of these rows is original evidence.
+MUTABLE_EVIDENCE_COLUMNS = {
+    "audit": {"worm_object_uri", "worm_receipt_sha256", "retained_until", "legal_hold", "legal_hold_id"},
+    "outbox": {"published_at", "publish_attempts", "last_error", "published_message_id", "available_at",
+               "locked_by", "lock_expires_at", "retention_until"},
+}
+MAPPING_FINDING_KINDS = {
+    "intake": "legacy_intake", "snapshot": "snapshot", "listing": "legacy_listing", "candidate": "legacy_candidate",
+    "promotion": "legacy_candidate", "outbox": "legacy_candidate", "audit": "audit",
+}
+BINDING_KEYS = ("listing_id", "property_id", "intake_id", "promotion_decision_id", "audit_event_id", "outbox_event_id")
+RECORD_NAMESPACES = {"intakes": "intake", "listings": "listing", "candidates": "candidate"}
 
 SOURCE_KIND_MAP = {
     "legacy_listing": "legacy_listing",
@@ -137,11 +153,15 @@ def _decode_json_object(value: Any) -> dict[str, Any] | None:
     return value if isinstance(value, dict) else None
 
 
-def _intake_url_sha256_candidates(row: dict[str, Any]) -> list[str]:
+def _recorded_state(value: Any, allowed: Any) -> bool:
+    """Membership for recorded values that may be any JSON type, including unhashable ones."""
+    return isinstance(value, str) and value in allowed
+
+
+def _intake_url_sha256_candidates(urls: Iterable[Any]) -> list[str]:
     """Collect raw and normalized SHA-256 digests for an Intake's recorded URLs."""
     hashes: set[str] = set()
-    for key in ("canonicalUrl", "originalUrl"):
-        raw_url = row.get(key)
+    for raw_url in urls:
         if not isinstance(raw_url, str) or not raw_url.strip():
             continue
         hashes.add(hashlib.sha256(raw_url.encode()).hexdigest())
@@ -158,90 +178,150 @@ def _extract_intake_target(intake: dict[str, Any], tenant_id: str) -> dict[str, 
     Pure deterministic UUID computation only: never registers absent or excluded
     Listings inside the migrator's mapping manifest.
     """
-    match_res = intake.get("matchResult")
-    target_conflict = match_res is not None and not isinstance(match_res, dict)
-    match_outcome: str | None = None
-    raw_targets: list[str] = []
-    if isinstance(match_res, dict):
-        outcome_val = match_res.get("outcome")
-        if isinstance(outcome_val, str) and outcome_val.strip():
-            match_outcome = outcome_val.strip()
-        elif outcome_val is not None:
-            target_conflict = True
-        raw_match_target = match_res.get("targetListingId")
-        if raw_match_target is not None and raw_match_target != "":
-            if isinstance(raw_match_target, str) and raw_match_target.strip():
-                raw_targets.append(raw_match_target)
-            else:
-                target_conflict = True
-    for key in ("resolved_listing_id", "resolvedListingId"):
-        raw_val = intake.get(key)
-        if raw_val is not None and raw_val != "":
-            if isinstance(raw_val, str) and raw_val.strip():
-                raw_targets.append(raw_val)
-            else:
-                target_conflict = True
+    presentation = intake.get("operator_presentation")
+    unreadable = False
+    declared: dict[str, str] = {}
+    for record in (intake, presentation if isinstance(presentation, dict) else {}):
+        match = record.get("matchResult")
+        values = [record.get("resolved_listing_id"), record.get("resolvedListingId")]
+        if isinstance(match, dict):
+            values.append(match.get("targetListingId"))
+        elif match is not None:
+            unreadable = True
+        for value in values:
+            if value is None or value == "":
+                continue
+            if not isinstance(value, str) or not value.strip():
+                unreadable = True
+                continue
+            declared.setdefault(
+                ensure_uuid(value, tenant_id=tenant_id, namespace="listing", preserve_uuid=False), value)
+    match = intake.get("matchResult")
+    outcome = match.get("outcome") if isinstance(match, dict) else None
+    conflict = unreadable or len(declared) > 1
+    target_uuid, target_id = next(iter(declared.items())) if len(declared) == 1 else (None, None)
+    return {
+        "declared_target_id": target_id,
+        "declared_target_uuid": target_uuid,
+        "declared_target_uuids": sorted(declared),
+        "match_outcome": outcome,
+        "target_conflict": conflict,
+        "is_explicit_resolved": (
+            target_uuid is not None
+            and not conflict
+            and intake.get("stage") == "READY"
+            and (outcome is None or _recorded_state(outcome, MATCH_OUTCOMES - UNDECIDED_MATCH_OUTCOMES))
+        ),
+    }
 
-    mapped_pairs: dict[str, str] = {}
-    for raw_target in raw_targets:
-        mapped_uuid = ensure_uuid(
-            raw_target,
-            tenant_id=tenant_id,
-            namespace="listing",
-            preserve_uuid=False,
+
+def _intake_source_history(row: dict[str, Any], tenant_id: str) -> dict[str, Any]:
+    """The one original attribution record, for migrated and quarantined Intakes alike."""
+    target = _extract_intake_target(row, tenant_id)
+    recorded = row.get("_recorded") or {}
+    return {
+        **{key: row.get(key) for key in (
+            "id", "tenantId", "stage", "submittedAt", "submittedBy", "intakeMethod", "version",
+            "sourcePolicyState", "originalUrl", "canonicalUrl", "sourceId",
+        )},
+        "sourceIdCandidates": recorded.get("sourceId") or [row.get("sourceId")],
+        "urlSha256Candidates": _intake_url_sha256_candidates(
+            value for key in ("canonicalUrl", "originalUrl") for value in recorded.get(key) or [row.get(key)]),
+        "declaredTargetListingId": target["declared_target_id"],
+        "declaredTargetListingUuid": target["declared_target_uuid"],
+        "declaredTargetListingUuids": target["declared_target_uuids"],
+        "matchOutcome": target["match_outcome"],
+        "targetIsExplicitResolved": target["is_explicit_resolved"],
+        "targetConflict": target["target_conflict"],
+    }
+
+
+def _match_result_readable(value: Any) -> bool:
+    """Whether a recorded match result can be persisted as typed evidence at all."""
+    def confidence(item: Any) -> bool:
+        if item is None or item == "":
+            return True
+        try:
+            return not isinstance(item, bool) and 0 <= float(item) <= 1
+        except (TypeError, ValueError):
+            return False
+
+    if value is None:
+        return True
+    if not isinstance(value, dict):
+        return False
+    candidates = value.get("candidates") or value.get("match_candidates") or []
+    target = value.get("targetListingId")
+    return (
+        (value.get("outcome") is None or _recorded_state(value["outcome"], MATCH_OUTCOMES))
+        and (target is None or target == "" or (isinstance(target, str) and bool(target.strip())))
+        and confidence(value.get("confidence"))
+        and isinstance(candidates, list)
+        and all(
+            isinstance(item, dict) and confidence(item.get("confidence"))
+            and (item.get("listing_id") is None or isinstance(item["listing_id"], str))
+            for item in candidates
         )
-        if mapped_uuid is None:
-            target_conflict = True
-        else:
-            mapped_pairs.setdefault(mapped_uuid, raw_target)
-
-    if len(mapped_pairs) > 1:
-        target_conflict = True
-    declared_target_uuid: str | None = None
-    declared_target_id: str | None = None
-    if len(mapped_pairs) == 1:
-        declared_target_uuid, declared_target_id = next(iter(mapped_pairs.items()))
-
-    is_explicit_resolved = (
-        declared_target_uuid is not None
-        and not target_conflict
-        and intake.get("stage") == "READY"
-        and match_outcome in (None, "NEW", "REVISION", "EXACT_DUPLICATE")
     )
+
+
+def _candidate_audit_sha256(audit_id: str | None, candidate_id: str) -> str:
+    return hashlib.sha256(f"{audit_id}:{candidate_id}".encode()).hexdigest()
+
+
+def _evidence_sha256(namespace: str, row: dict[str, Any]) -> str:
+    """Digest of what the migration itself recorded, without relay or custody columns."""
+    return _mapping_row_sha256(
+        {key: value for key, value in row.items() if key not in MUTABLE_EVIDENCE_COLUMNS[namespace]})
+
+
+def _record_key(tenant_id: str, kind: str, record: Any, record_id: Any, *, foreign: bool = False) -> str:
+    """Stable ledger key of one source record; never stores another tenant's identifiers."""
+    if isinstance(record_id, str) and record_id.strip():
+        key = ensure_uuid(record_id, tenant_id=tenant_id, namespace=RECORD_NAMESPACES[kind], preserve_uuid=False)
+    else:
+        text = json.dumps(record, sort_keys=True, default=repr) if isinstance(record, dict) else repr(record)
+        key = "unidentified:" + hashlib.sha256(text.encode()).hexdigest()
+    return f"foreign:{key}" if foreign else str(key)
+
+
+def _disposition_counts(kind: str, ledger: dict[str, list[str]]) -> dict[str, Any]:
+    """Every persisted denominator is this sum over the individual dispositions."""
+    outcomes = [outcome for entry in ledger.values() for outcome in entry]
+    # Sorted: jsonb does not keep the ledger's insertion order.
+    mapped = sorted(key for key, entry in ledger.items() if "mapped" in entry and _strict_uuid(key))
     return {
-        "declared_target_id": declared_target_id,
-        "declared_target_uuid": declared_target_uuid,
-        "match_outcome": match_outcome,
-        "target_conflict": target_conflict,
-        "is_explicit_resolved": is_explicit_resolved,
+        f"{kind}_received": len(outcomes),
+        f"{kind}_mapped_records": outcomes.count("mapped"),
+        f"{kind}_quarantined": outcomes.count("quarantined"),
+        f"{kind}_excluded": outcomes.count("excluded"),
+        kind: len(mapped),
+        f"{kind}_sha256": calculate_checksum(mapped),
+        f"{kind[:-1]}_ids": mapped,
     }
 
 
-def _quarantined_intake_source_history(row: dict[str, Any], tenant_id: str) -> dict[str, Any]:
-    """Capture minimal attribution conflict evidence for a quarantined raw Intake."""
-    target_info = _extract_intake_target(row, tenant_id)
-    return {
-        **{
-            key: row.get(key)
-            for key in (
-                "id",
-                "tenantId",
-                "stage",
-                "submittedAt",
-                "submittedBy",
-                "intakeMethod",
-                "version",
-                "sourceId",
-                "originalUrl",
-                "canonicalUrl",
-            )
-        },
-        "urlSha256Candidates": _intake_url_sha256_candidates(row),
-        "declaredTargetListingId": target_info["declared_target_id"],
-        "declaredTargetListingUuid": target_info["declared_target_uuid"],
-        "matchOutcome": target_info["match_outcome"],
-        "targetConflict": target_info["target_conflict"],
-    }
+def _proof_dispositions(proof: dict[str, Any], kind: str) -> dict[str, list[str]]:
+    """Read one receipt's ledger; older receipts only knew mapped IDs and totals."""
+    if "dispositions" in proof:
+        return proof["dispositions"][kind]
+    ledger = {str(key): ["mapped"] for key in proof.get(f"{kind[:-1]}_ids") or []}
+    rest = {name: proof.get(f"{kind}_{name}") or 0 for name in ("quarantined", "excluded")}
+    repeated = (proof.get(f"{kind}_received") or 0) - len(ledger) - sum(rest.values())
+    unattributed = [*["mapped"] * max(repeated, 0), *["quarantined"] * rest["quarantined"],
+                    *["excluded"] * rest["excluded"]]
+    return {**ledger, **({"unattributed": unattributed} if unattributed else {})}
+
+
+def _merge_dispositions(previous: dict[str, list[str]], current: dict[str, list[str]]) -> dict[str, list[str]]:
+    """Replace only what this run judged again; a partial resume never shrinks the total."""
+    merged = {key: list(entry) for key, entry in previous.items()}
+    for key, outcomes in current.items():
+        kept = merged.get(key, [])[len(outcomes):]
+        if "mapped" not in outcomes:  # One target cannot stay mapped through its repeated rows.
+            kept = ["quarantined" if outcome == "mapped" else outcome for outcome in kept]
+        merged[key] = [*outcomes, *kept]
+    return merged
 
 
 def ensure_uuid(val: Any, default: str | None = None, *, tenant_id: str | None = None,
@@ -412,6 +492,8 @@ def _normalize_intake(value: dict[str, Any]) -> tuple[dict[str, Any], dict[str, 
     Bridge identity/history is authoritative, including explicit nulls. Conflicts
     are findings, never a reason to choose a different alias or display identity.
     """
+    if not isinstance(value, dict):
+        value = {}
     bridge = "intake_id" in value or "scope" in value
     presentation = value.get("operator_presentation", {}) if bridge else {}
     errors: dict[str, str] = {}
@@ -437,6 +519,8 @@ def _normalize_intake(value: dict[str, Any]) -> tuple[dict[str, Any], dict[str, 
         )},
     }
     scoped = {"tenantId", "heatZoneId", "brandId", "regionId", "assignedAreaId"}
+    # A contradicted alias still says which Listing the record might belong to.
+    row["_recorded"] = recorded = {}
     for key, names in aliases.items():
         candidates = []
         if bridge and key in scoped:
@@ -448,6 +532,8 @@ def _normalize_intake(value: dict[str, Any]) -> tuple[dict[str, Any], dict[str, 
         if not candidates:
             continue
         row[key] = candidates[0]
+        if key in {"sourceId", "originalUrl", "canonicalUrl"}:
+            recorded[key] = [item for index, item in enumerate(candidates) if item not in candidates[:index]]
         if any(candidate != candidates[0] for candidate in candidates[1:]):
             errors[key] = "INVALID_SCOPE" if key in scoped else "STATE_MAPPING_CONFLICT"
     for key in ("tenantId", "submittedBy", "heatZoneId", "brandId", "regionId", "assignedAreaId"):
@@ -462,12 +548,12 @@ def _normalize_intake(value: dict[str, Any]) -> tuple[dict[str, Any], dict[str, 
         errors["id"] = "MISSING_EVIDENCE"
     if not _historical_time(row.get("submittedAt")):
         errors["submittedAt"] = "MISSING_EVIDENCE"
-    if row.get("stage") not in {
+    if not _recorded_state(row.get("stage"), {
         "SUBMITTED", "CHECKING_IDENTITY", "CHECKING_SOURCE_POLICY", "AWAITING_ASSISTED_ENTRY",
         "RETRIEVING", "PARSING", "MATCHING", "NEEDS_REVIEW", "READY", "QUARANTINED", "FAILED", "CANCELLED",
-    }:
+    }):
         errors["stage"] = "STATE_MAPPING_CONFLICT"
-    if row.get("intakeMethod") not in {"URL", "MANUAL", "CSV", "APPROVED_FEED", "OPERATOR_SNAPSHOT"}:
+    if not _recorded_state(row.get("intakeMethod"), {"URL", "MANUAL", "CSV", "APPROVED_FEED", "OPERATOR_SNAPSHOT"}):
         errors["intakeMethod"] = "MISSING_EVIDENCE"
     if not isinstance(row.get("sourceId"), str) or not row["sourceId"].strip():
         errors["sourceId"] = "MISSING_EVIDENCE"
@@ -476,8 +562,17 @@ def _normalize_intake(value: dict[str, Any]) -> tuple[dict[str, Any], dict[str, 
     for key in ("originalUrl", "canonicalUrl"):
         if row.get(key) is not None and not isinstance(row[key], str):
             errors[key] = "STATE_MAPPING_CONFLICT"
-    if row.get("sourcePolicyState") not in {None, "APPROVED_RETRIEVAL", "ASSISTED_ENTRY_ONLY", "AUTH_REQUIRED", "SOURCE_BLOCKED", "POLICY_UNKNOWN"}:
+    if row.get("sourcePolicyState") is not None and not _recorded_state(row["sourcePolicyState"], {
+        "APPROVED_RETRIEVAL", "ASSISTED_ENTRY_ONLY", "AUTH_REQUIRED", "SOURCE_BLOCKED", "POLICY_UNKNOWN",
+    }):
         errors["sourcePolicyState"] = "STATE_MAPPING_CONFLICT"
+    if not all(_match_result_readable(record.get("matchResult")) for record in (value, presentation)):
+        errors["matchResult"] = "STATE_MAPPING_CONFLICT"
+    elif "matchResult" in value and "matchResult" in presentation and value["matchResult"] != presentation["matchResult"]:
+        errors["matchResult"] = "STATE_MAPPING_CONFLICT"
+    for key in ("resolved_listing_id", "resolvedListingId", "correlationId", "snapshotId"):
+        if row.get(key) is not None and not isinstance(row[key], str):
+            errors[key] = "STATE_MAPPING_CONFLICT"
     if row.get("version") is not None and (type(row["version"]) is not int or row["version"] <= 0):
         errors["version"] = "STATE_MAPPING_CONFLICT"
     return row, errors
@@ -494,6 +589,7 @@ class IntakeMigrator:
         self._mapping_tenant: str | None = None
         self._mapping_entries: dict[tuple[str, str], dict[str, Any]] = {}
         self._mapping_accepted: set[tuple[str, str]] = set()
+        self._mapping_reported: set[tuple[str, str]] = set()
         if not self._is_sqlite() and hasattr(self.db_conn, "autocommit"):
             try:
                 self.db_conn.autocommit = False
@@ -544,7 +640,7 @@ class IntakeMigrator:
                 rows = []
         if created_mapping is not None:
             entry = self._mapping_entries[created_mapping]
-            if entry.get("_existed"):
+            if entry.get("_existed") or entry.get("_conflict"):
                 raise ValueError("MIGRATION_MAPPING_CREATE_OWNERSHIP_CONFLICT")
             entry["created"] = True
             self._mapping_accepted.add(created_mapping)
@@ -611,6 +707,7 @@ class IntakeMigrator:
     def _begin_mapping(self, tenant_id: str) -> None:
         self._mapping_tenant, self._mapping_entries = tenant_id, {}
         self._mapping_accepted = set()
+        self._mapping_reported = set()
         # A new reference cannot bypass an older mapping epoch and silently
         # create parallel canonical targets. Unknown tenant history needs an
         # explicit compatibility reconciliation, never inferred re-keying.
@@ -645,14 +742,14 @@ class IntakeMigrator:
                 for entry in proof["expected"]["mapping_manifest"]["entries"]:
                     if (entry["namespace"] == namespace and entry["source_key"] == source_key
                             and entry["target_id"] == target_id and entry["created"]):
-                        if entry.get("target_source_id") != row.get("source_id"):
-                            raise ValueError("MIGRATION_MAPPING_SOURCE_OWNER_CHANGED")
+                        conflict = ({"_conflict": "source_owner_changed"}
+                                    if entry.get("target_source_id") != row.get("source_id") else {})
                         if (proof["actual"].get("rollback_disposition") == "ROLLED_BACK"
                                 and _mapping_row_sha256(row) != entry["created_row_sha256"]):
                             raise ValueError("MIGRATION_MAPPING_RETIRED_TARGET_CHANGED")
                         return {"creator_migration_id": reference["migration_id"],
                             "creator_finding_id": str(proof["finding_id"]),
-                            "creator_entry_sha256": canonical_sha256(entry)}
+                            "creator_entry_sha256": canonical_sha256(entry), **conflict}
         raise ValueError("MIGRATION_MAPPING_EXISTING_TARGET_UNPROVEN")
 
     def _map_key(self, namespace: str, source_key: Any) -> str | None:
@@ -676,11 +773,12 @@ class IntakeMigrator:
         rows = self._execute(f"SELECT * FROM {target_table} WHERE {column}=%s AND tenant_id=%s" + suffix,
             (target_id, self._mapping_tenant), tenant_id=self._mapping_tenant)
         if previous:
+            # The caller quarantines a conflicting record; the manifest keeps its history.
             if not rows:
-                raise ValueError("MIGRATION_MAPPING_TARGET_MISSING")
-            if previous.get("target_source_id") != rows[0].get("source_id"):
-                raise ValueError("MIGRATION_MAPPING_SOURCE_OWNER_CHANGED")
-            if not previous["created"]:
+                previous["_conflict"] = "target_missing"
+            elif previous.get("target_source_id") != rows[0].get("source_id"):
+                previous["_conflict"] = "source_owner_changed"
+            elif not previous["created"]:
                 self._known_mapping_binding(namespace, source_key, target_id, rows[0])
             previous["_checked"] = True
             return target_id
@@ -694,6 +792,10 @@ class IntakeMigrator:
             **binding, "_checked": True, "_existed": bool(rows), "_proven": bool(binding),
         }
         return target_id
+
+    def _mapping_conflict(self, namespace: str, source_key: str) -> str | None:
+        """Why an already recorded target cannot be resumed, if it cannot."""
+        return self._mapping_entries.get((namespace, source_key), {}).get("_conflict")
 
     def _accept_mapping(self, namespace: str, source_key: Any) -> None:
         if source_key is None or source_key == "":
@@ -713,16 +815,24 @@ class IntakeMigrator:
             table, column = entry["target_table"], entry["target_column"]
             rows = self._execute(f"SELECT * FROM {table} WHERE {column}=%s AND tenant_id=%s",
                 (entry["target_id"], self._mapping_tenant), tenant_id=self._mapping_tenant)
-            if not rows:
-                if entry["created_row_sha256"] is not None:
-                    raise ValueError("MIGRATION_MAPPING_TARGET_MISSING")
-                continue  # A planned key rejected before target creation is not a mapping.
-            actual = _mapping_row_sha256(rows[0])
+            actual = _mapping_row_sha256(rows[0]) if rows else None
             if entry["created_row_sha256"] is None:
+                if not rows:
+                    continue  # A planned key rejected before target creation is not a mapping.
                 entry["created_row_sha256"] = actual
                 entry["target_source_id"] = rows[0].get("source_id")
-            elif not entry["created"] and actual != entry["created_row_sha256"]:
-                raise ValueError("MIGRATION_MAPPING_REUSED_TARGET_CHANGED")
+            elif (not rows or (not entry["created"] and actual != entry["created_row_sha256"])) and (
+                    key not in self._mapping_reported):
+                # Keep the original entry and say which record lost its target;
+                # aborting here would leave neither a finding nor a denominator.
+                self._mapping_reported.add(key)
+                self._create_finding(
+                    tenant_id=self._mapping_tenant, source_kind=MAPPING_FINDING_KINDS.get(entry["namespace"], "identity"),
+                    source_id=entry["source_key"], target_ids=[entry["target_id"]],
+                    finding_type="STATE_MAPPING_CONFLICT", severity="BLOCKING",
+                    expected={"namespace": entry["namespace"], "created_row_sha256": entry["created_row_sha256"]},
+                    actual={"target_exists": bool(rows), "row_sha256": actual},
+                )
             entries.append({name: value for name, value in entry.items() if not name.startswith("_")})
         payload = {"schema_version": 1, "transformation_version": MAPPING_VERSION,
             "tenant_id": self._mapping_tenant, "migration_id": self.migration_ref, "entries": entries}
@@ -765,659 +875,370 @@ class IntakeMigrator:
             return False
         return bool(self._execute("SELECT source_id FROM intake.source_registry WHERE source_id = %s", (source_id,)))
 
-    def _intake_transition_history(self, tenant_id: str, intake_uuid: str) -> dict[str, Any]:
-        """Read persisted sequence_no=1 transition source_history for an Intake."""
-        rows = self._execute(
-            "SELECT reason_text FROM intake.intake_stage_transitions "
-            "WHERE tenant_id = %s AND intake_id = %s AND sequence_no = 1",
-            (tenant_id, intake_uuid),
-            tenant_id=tenant_id,
-        )
-        if not rows:
-            return {}
-        decoded = _decode_json_object(rows[0].get("reason_text"))
-        if not decoded:
-            return {}
-        history = decoded.get("source_history")
-        return history if isinstance(history, dict) else {}
+    def _creator_records(self, tenant_id: str) -> dict[str, Any]:
+        """Original target rows and Candidate bindings, from every receipt that still owns them.
 
-    def _load_intake_attribution_context(
-        self,
-        tenant_id: str,
-        listing_uuid: str,
-        listing_source_id: str,
-        clean_url_sha: str | None,
-    ) -> dict[str, list[dict[str, Any]]]:
-        """Load open quarantined-intake conflicts matching this Listing or URL."""
-        rows = self._execute(
-            "SELECT finding_id, source_id, actual "
-            "FROM workflow.reconciliation_findings "
-            "WHERE tenant_id = %s AND source_kind = 'snapshot' "
-            "AND severity = 'BLOCKING' AND status = 'OPEN'",
-            (tenant_id,),
-            tenant_id=tenant_id,
-        )
-        listing_conflicts: list[dict[str, Any]] = []
-        url_conflicts: list[dict[str, Any]] = []
-        for row in rows:
-            actual = _decode_json_object(row.get("actual"))
-            if not actual:
-                continue
-            history = actual.get("source_history")
-            if not isinstance(history, dict):
-                continue
-            declared_uuid = _strict_uuid(history.get("declaredTargetListingUuid"))
-            src = history.get("sourceId")
-            url_hashes = history.get("urlSha256Candidates")
-            url_hash_set = (
-                {h for h in url_hashes if isinstance(h, str) and h}
-                if isinstance(url_hashes, list)
-                else set()
-            )
-            info = {
-                "finding_id": _strict_uuid(row.get("finding_id")),
-                "source_id": row.get("source_id"),
-                "intake_source_id": src,
-                "source_registered": self._source_registered(src),
-                "declared_target_listing_uuid": declared_uuid,
-                "target_conflict": bool(history.get("targetConflict")),
-            }
-            if declared_uuid == listing_uuid:
-                listing_conflicts.append(info)
-            elif (
-                clean_url_sha is not None
-                and clean_url_sha in url_hash_set
-                and declared_uuid is None
-                and (not info["source_registered"] or src == listing_source_id)
-            ):
-                url_conflicts.append(info)
-        return {
-            "quarantined_listing_conflicts": listing_conflicts,
-            "quarantined_url_conflicts": url_conflicts,
+        A later migration reference reuses a target but never becomes its
+        evidence: both resume and shadow judge the row against its creator.
+        """
+        created: dict[tuple[str, str], dict[str, Any]] = {}
+        bindings: dict[str, dict[str, str]] = {}
+        conflicting: set[str] = set()
+        owned_bindings: set[str] = set()
+        listing_months: dict[str, set[str]] = {}
+        references = self._execute(
+            "SELECT DISTINCT migration_id FROM workflow.reconciliation_findings "
+            "WHERE tenant_id=%s AND severity='INFO' AND source_id LIKE 'PROOF-%%' ORDER BY migration_id",
+            (tenant_id,), tenant_id=tenant_id)
+        for reference in references:
+            try:
+                proofs = self._mapping_proofs(tenant_id, reference["migration_id"])
+            except ValueError:
+                if reference["migration_id"] == self.migration_ref:
+                    raise
+                continue  # Unknown history of another batch is not evidence.
+            for proof in proofs:
+                if proof["actual"].get("rollback_disposition") == "ROLLED_BACK":
+                    continue
+                entries = {(entry["namespace"], entry["target_id"]): entry
+                           for entry in proof["expected"]["mapping_manifest"]["entries"] if entry["created"]}
+                created.update(entries)
+                month = proof["expected"]["selectors"]["month"]
+                if month:
+                    for listing_id in proof["expected"].get("listing_ids") or []:
+                        listing_months.setdefault(listing_id, set()).add(month)
+                for candidate_id, binding in (proof["expected"].get("candidate_bindings") or {}).items():
+                    if not isinstance(binding, dict):
+                        conflicting.add(candidate_id)
+                        continue
+                    owned = ("candidate", candidate_id) in entries
+                    known = bindings.get(candidate_id)
+                    if known is not None and any(known.get(key) != binding.get(key) for key in BINDING_KEYS):
+                        conflicting.add(candidate_id)
+                    if known is None or (owned and candidate_id not in owned_bindings):
+                        bindings[candidate_id] = binding
+                    if owned:
+                        owned_bindings.add(candidate_id)
+        return {"created": created, "bindings": bindings, "conflicting": conflicting, "listing_months": listing_months}
+
+    def _load_intake_evidence(
+        self, tenant_id: str, creators: dict[str, Any], unmigrated: Iterable[dict[str, Any]] = (),
+    ) -> dict[str, Any]:
+        """Describe every known Intake by what it originally recorded.
+
+        ``targets`` holds only recorded resolutions, never a suggestion. The
+        sequence-1 transition outranks the current foreign key, which is empty
+        whenever the Listing arrived in a later partition. Loaded once per
+        backfill or shadow pass, so each Candidate is judged on the same facts.
+        """
+        registered = {str(row["source_id"]) for row in self._execute("SELECT source_id FROM intake.source_registry")}
+        transitions = {
+            str(row["intake_id"]): row for row in self._execute(
+                "SELECT * FROM intake.intake_stage_transitions WHERE tenant_id = %s AND sequence_no = 1",
+                (tenant_id,), tenant_id=tenant_id)
         }
+        cases: dict[str, list[dict[str, Any]]] = {}
+        for row in self._execute("SELECT intake_id, outcome, status FROM identity.match_cases WHERE tenant_id = %s",
+                                 (tenant_id,), tenant_id=tenant_id):
+            cases.setdefault(str(row["intake_id"]), []).append(row)
+
+        evidence: list[dict[str, Any]] = []
+        persisted: set[str] = set()
+        for row in self._execute(
+            "SELECT intake_id, source_id, resolved_listing_id, canonical_url_sha256, processing_state, "
+            "source_policy_state, deleted_at, submitted_at FROM intake.intakes WHERE tenant_id = %s",
+            (tenant_id,), tenant_id=tenant_id,
+        ):
+            raw_id = str(row["intake_id"])
+            persisted.add(raw_id)
+            transition = transitions.get(raw_id)
+            decoded = _decode_json_object(transition.get("reason_text")) if transition else None
+            history = decoded.get("source_history") if decoded else None
+            history = history if isinstance(history, dict) else {}
+            url_sha = str(row["canonical_url_sha256"] or "").strip() or None
+
+            drift: list[str] = []
+            original = creators["created"].get(("transition", str(transition["transition_id"]))) if transition else None
+            if ("intake", raw_id) in creators["created"] and original is None:
+                drift.append("original_transition_missing")
+            elif original is not None and _mapping_row_sha256(transition) != original["created_row_sha256"]:
+                drift.append("original_transition_changed")
+            trusted = not drift
+            if "sourceId" in history and history["sourceId"] != row["source_id"]:
+                drift.append("source_changed")
+            if "canonicalUrl" in history and url_sha != (
+                    hashlib.sha256(history["canonicalUrl"].encode()).hexdigest()
+                    if isinstance(history["canonicalUrl"], str) and history["canonicalUrl"] else None):
+                drift.append("url_changed")
+            current_target = row["resolved_listing_id"]
+            explicit = (_strict_uuid(history.get("declaredTargetListingUuid"))
+                        if history.get("targetIsExplicitResolved") else None)
+            if current_target is not None and (
+                    _strict_uuid(current_target) is None or explicit not in (None, _strict_uuid(current_target))):
+                drift.append("target_changed")
+            if row["deleted_at"] is not None:
+                drift.append("deleted")
+
+            conflict = bool(history.get("targetConflict"))
+            targets = {explicit} if explicit else {
+                target for target in (
+                    _strict_uuid(current_target),
+                    *((history.get("declaredTargetListingUuids") or []) if conflict else []),
+                ) if target
+            }
+            if not trusted and _strict_uuid(current_target):
+                targets.add(_strict_uuid(current_target))
+            outcomes = {history.get("matchOutcome"), *(case["outcome"] for case in cases.get(raw_id, []))}
+            statuses = {case["status"] for case in cases.get(raw_id, [])}
+            issues = [issue for issue, present in (
+                ("target_conflict", conflict),
+                ("possible_match", "POSSIBLE_MATCH" in outcomes),
+                ("needs_review", row["processing_state"] == "NEEDS_REVIEW"),
+            ) if present]
+            ambiguous = bool(issues)
+            issues += [issue for issue, present in (
+                ("match_quarantined", "QUARANTINED" in outcomes),
+                ("match_withdrawn", bool(statuses & WITHDRAWN_MATCH_STATUSES)),
+                ("source_blocked", "SOURCE_BLOCKED" in {row["source_policy_state"], history.get("sourcePolicyState")}),
+                ("not_ready", row["processing_state"] != "READY"),
+            ) if present]
+            evidence.append({
+                "origin": "persisted", "intake_id": _strict_uuid(row["intake_id"]), "raw_id": raw_id, "finding_id": None,
+                "sources": {row["source_id"], *([history["sourceId"]] if "sourceId" in history else [])},
+                "url_hashes": {value for value in (url_sha, *_intake_url_sha256_candidates(
+                    (history.get("canonicalUrl"), history.get("originalUrl")))) if value},
+                "targets": targets, "settled": bool(targets) and trusted and not conflict,
+                "unreadable": conflict and len(history.get("declaredTargetListingUuids") or []) < 2,
+                "drift": drift, "issues": [*drift, *issues], "ambiguous": ambiguous,
+                "retired": "deleted" in drift or row["processing_state"] == "CANCELLED",
+                "explicit": explicit, "month": _partition_month(history.get("submittedAt") or row["submitted_at"]),
+            })
+
+        def unpersisted(origin: str, label: Any, finding_id: Any, history: dict[str, Any]) -> dict[str, Any]:
+            explicit = bool(history.get("targetIsExplicitResolved"))
+            declared = {target for target in (
+                *(history.get("declaredTargetListingUuids") or []), history.get("declaredTargetListingUuid"),
+            ) if _strict_uuid(target)}
+            return {
+                "origin": origin, "intake_id": None, "raw_id": str(label), "finding_id": _strict_uuid(finding_id),
+                "sources": {value if isinstance(value, str) else None
+                            for value in history.get("sourceIdCandidates") or [history.get("sourceId")]},
+                "url_hashes": set(history.get("urlSha256Candidates") or []), "targets": declared,
+                "settled": explicit, "unreadable": bool(history.get("targetConflict")) and len(declared) < 2, "drift": [], "issues": [origin], "ambiguous": True, "retired": False,
+                "explicit": history.get("declaredTargetListingUuid") if explicit else None,
+                "month": _partition_month(history.get("submittedAt")),
+            }
+
+        for row in self._execute(
+            "SELECT finding_id, source_id, severity, actual FROM workflow.reconciliation_findings "
+            "WHERE tenant_id = %s AND source_kind = 'snapshot' AND severity IN ('BLOCKING', 'WARNING') "
+            "AND status = 'OPEN'", (tenant_id,), tenant_id=tenant_id,
+        ):
+            history = (_decode_json_object(row["actual"]) or {}).get("source_history")
+            if isinstance(history, dict):
+                origin = "quarantined" if row["severity"] == "BLOCKING" else "other_partition"
+                evidence.append(unpersisted(origin, row["source_id"], row["finding_id"], history))
+        evidence += [unpersisted("other_partition", history.get("id"), None, history) for history in unmigrated]
+        # A persisted original is the record; an earlier held-back or a later
+        # malformed submission of the same Intake is not a second claimant.
+        evidence = [
+            item for item in evidence if item["origin"] == "persisted" or (
+                (item["origin"] == "quarantined" or item["explicit"] is not None)
+                and ensure_uuid(item["raw_id"], tenant_id=tenant_id, namespace="intake", preserve_uuid=False) not in persisted)
+        ]
+        index: dict[str, Any] = {"by_target": {}, "by_url": {}, "waiting": {}, "persisted": {}}
+        for item in evidence:
+            item["unregistered"] = not item["sources"] <= registered
+            if item["origin"] == "other_partition":
+                index["waiting"].setdefault(item["explicit"], []).append(item)
+                continue
+            if item["origin"] == "persisted":
+                index["persisted"][item["raw_id"]] = item
+            for target in item["targets"]:
+                index["by_target"].setdefault(target, []).append(item)
+            for url_hash in item["url_hashes"]:
+                index["by_url"].setdefault(url_hash, []).append(item)
+        return index
 
     def _resolve_candidate_intake(
-        self,
-        tenant_id: str,
-        listing_uuid: str,
-        listing_source_id: Any,
-        url_sha: str | None,
+        self, evidence: dict[str, Any], listing_uuid: str, listing_source_id: Any, url_sha: str | None,
     ) -> tuple[str | None, dict[str, Any] | None]:
         """Prove the unique Intake belonging to a Candidate's Listing.
 
         Shared by initial backfill, resume verification, and shadow comparison.
-        Never uses an OR lookup, row-order guess, silent fallback, or fabricated UUID.
+        An original explicit target outranks a shared URL; the same source and
+        URL count only when nothing else claims the Listing. Never a row-order
+        guess, silent fallback, or fabricated UUID.
         """
-        if (
-            not isinstance(listing_source_id, str)
-            or not listing_source_id.strip()
-            or listing_source_id != listing_source_id.strip()
-        ):
+        def blocked(finding_type: str, basis: str, expected: dict[str, Any], related: list[dict[str, Any]],
+                    **actual: Any) -> tuple[None, dict[str, Any]]:
             return None, {
-                "finding_type": "MISSING_EVIDENCE",
-                "expected": {"listing_source_id": "registered non-empty source_id"},
-                "actual": {"listing_id": listing_uuid, "source_id": listing_source_id},
-                "target_ids": [],
+                "finding_type": finding_type, "expected": expected,
+                "actual": {
+                    "listing_id": listing_uuid, "source_id": listing_source_id, "resolution_basis": basis,
+                    "matching_intake_ids": sorted(item["intake_id"] for item in related if item["intake_id"]),
+                    "evidence": sorted(
+                        ({"record": item["raw_id"], "finding_id": item["finding_id"], "issues": item["issues"]}
+                         for item in related if item["issues"] or item["intake_id"] is None),
+                        key=lambda entry: (entry["record"], str(entry["finding_id"]))),
+                    **actual,
+                },
+                "target_ids": sorted(item["intake_id"] for item in related if item["intake_id"]),
             }
+
+        def decide(basis: str, related: list[dict[str, Any]]) -> tuple[str | None, dict[str, Any] | None] | None:
+            active = [item for item in related if not item["retired"]]
+            if not related:
+                return None
+            if not active:
+                return blocked("STATE_MAPPING_CONFLICT", basis, {"valid_original_intake": True}, related)
+            if any(item["origin"] == "persisted" and item["intake_id"] is None for item in active):
+                return blocked("STATE_MAPPING_CONFLICT", basis, {"valid_canonical_intake_uuid": True}, active)
+            if any(item["unregistered"] for item in active):
+                return blocked("MISSING_EVIDENCE", basis, {"intake_source_id": "registered non-empty source_id"}, active)
+            if len(active) > 1:
+                return blocked("AMBIGUOUS_IDENTITY", basis, {"unique_intake_for_listing": True}, active)
+            if active[0]["issues"]:
+                return blocked("AMBIGUOUS_IDENTITY" if active[0]["ambiguous"] else "STATE_MAPPING_CONFLICT", basis,
+                               {"processing_state": "READY", "resolved_match_outcome": True}, active)
+            return active[0]["intake_id"], None
+
+        if (not isinstance(listing_source_id, str) or not listing_source_id.strip()
+                or listing_source_id != listing_source_id.strip()):
+            return blocked("MISSING_EVIDENCE", "listing_source_id",
+                           {"listing_source_id": "registered non-empty source_id"}, [])
+
+        owners = decide("original_target", evidence["by_target"].get(listing_uuid, []))
+        if owners is not None:
+            return owners
+        waiting = evidence["waiting"].get(listing_uuid)
+        if waiting:
+            return blocked("MISSING_EVIDENCE", "other_partition_target",
+                           {"original_owner_migrated": True}, waiting)
 
         clean_url_sha = url_sha.strip() if isinstance(url_sha, str) and url_sha.strip() else None
-        q_ctx = self._load_intake_attribution_context(
-            tenant_id, listing_uuid, listing_source_id, clean_url_sha
+        same_url = evidence["by_url"].get(clean_url_sha, [])
+        by_url = decide("canonical_url_sha256", [
+            item for item in same_url
+            if not item["settled"] and (
+                listing_source_id in item["sources"] or item["unregistered"] or item["unreadable"])
+        ])
+        if by_url is not None:
+            return by_url
+        return blocked(
+            "ORPHAN_REFERENCE", "canonical_url_sha256", {"intake_exists": True}, [], intake_exists=False,
+            canonical_url_sha256_present=clean_url_sha is not None,
+            other_listing_intake_ids=sorted(item["intake_id"] for item in same_url if item["settled"] and item["intake_id"]),
+            other_source_intake_ids=sorted(
+                item["intake_id"] for item in same_url if not item["settled"] and item["intake_id"]),
         )
-        q_listing_conflicts = q_ctx["quarantined_listing_conflicts"]
-        if q_listing_conflicts:
-            has_unregistered = any(not c["source_registered"] for c in q_listing_conflicts)
-            return None, {
-                "finding_type": "MISSING_EVIDENCE" if has_unregistered else "AMBIGUOUS_IDENTITY",
-                "expected": {"no_quarantined_conflicting_intake": True},
-                "actual": {
-                    "listing_id": listing_uuid,
-                    "source_id": listing_source_id,
-                    "resolution_basis": "quarantined_intake_target",
-                    "quarantined_intake_source_ids": sorted(
-                        str(c["source_id"]) for c in q_listing_conflicts
-                    ),
-                    "quarantined_finding_ids": _valid_target_ids(
-                        *(c["finding_id"] for c in q_listing_conflicts)
-                    ),
-                },
-                "target_ids": [],
-            }
 
-        # Stage 1: explicit resolved_listing_id binding (allows cross-source match resolution
-        # only when unique, canonical UUID, registered source_id, and resolved READY state).
-        resolved_rows = self._execute(
-            "SELECT i.intake_id, i.source_id, i.resolved_listing_id, i.canonical_url_sha256, "
-            "i.processing_state, mc.outcome AS match_case_outcome "
-            "FROM intake.intakes i "
-            "LEFT JOIN identity.match_cases mc "
-            "ON mc.intake_id = i.intake_id AND mc.tenant_id = i.tenant_id "
-            "WHERE i.tenant_id = %s AND i.resolved_listing_id = %s",
-            (tenant_id, listing_uuid),
-            tenant_id=tenant_id,
-        )
-        invalid_resolved_ids = [
-            r.get("intake_id") for r in resolved_rows if _strict_uuid(r.get("intake_id")) is None
-        ]
-        if invalid_resolved_ids:
-            return None, {
-                "finding_type": "STATE_MAPPING_CONFLICT",
-                "expected": {"valid_canonical_intake_uuid": True},
-                "actual": {
-                    "listing_id": listing_uuid,
-                    "resolution_basis": "resolved_listing_id",
-                    "invalid_intake_ids": [_raw_id_for_json(v) for v in invalid_resolved_ids],
-                },
-                "target_ids": [],
-            }
-        if len(resolved_rows) > 1:
-            matched_ids = sorted(
-                uid for r in resolved_rows if (uid := _strict_uuid(r["intake_id"])) is not None
-            )
-            return None, {
-                "finding_type": "AMBIGUOUS_IDENTITY",
-                "expected": {"unique_intake_for_listing": True},
-                "actual": {
-                    "listing_id": listing_uuid,
-                    "resolution_basis": "resolved_listing_id",
-                    "matching_intake_ids": matched_ids,
-                },
-                "target_ids": matched_ids,
-            }
-        if len(resolved_rows) == 1:
-            row = resolved_rows[0]
-            intake_uuid = _strict_uuid(row["intake_id"])
-            assert intake_uuid is not None
-            intake_source = row.get("source_id")
-            if not self._source_registered(intake_source):
-                return None, {
-                    "finding_type": "MISSING_EVIDENCE",
-                    "expected": {"intake_source_id": "registered non-empty source_id"},
-                    "actual": {
-                        "listing_id": listing_uuid,
-                        "intake_id": intake_uuid,
-                        "source_id": intake_source,
-                        "resolution_basis": "resolved_listing_id",
-                    },
-                    "target_ids": [intake_uuid],
-                }
-            processing_state = row.get("processing_state")
-            match_case_outcome = row.get("match_case_outcome")
-            history = self._intake_transition_history(tenant_id, intake_uuid)
-            history_outcome = history.get("matchOutcome")
-            target_conflict = bool(history.get("targetConflict"))
-            declared_uuid = _strict_uuid(history.get("declaredTargetListingUuid"))
-            if declared_uuid is not None and declared_uuid != listing_uuid:
-                return None, {
-                    "finding_type": "STATE_MAPPING_CONFLICT",
-                    "expected": {"declared_target_listing_id": listing_uuid},
-                    "actual": {
-                        "listing_id": listing_uuid,
-                        "intake_id": intake_uuid,
-                        "declared_target_listing_uuid": declared_uuid,
-                        "resolution_basis": "resolved_listing_id",
-                    },
-                    "target_ids": [intake_uuid],
-                }
-            if (
-                target_conflict
-                or match_case_outcome in ("POSSIBLE_MATCH", "QUARANTINED")
-                or history_outcome in ("POSSIBLE_MATCH", "QUARANTINED")
-                or processing_state != "READY"
-            ):
-                is_ambiguous = (
-                    target_conflict
-                    or match_case_outcome == "POSSIBLE_MATCH"
-                    or history_outcome == "POSSIBLE_MATCH"
-                    or processing_state == "NEEDS_REVIEW"
-                )
-                return None, {
-                    "finding_type": "AMBIGUOUS_IDENTITY" if is_ambiguous else "STATE_MAPPING_CONFLICT",
-                    "expected": {"processing_state": "READY", "resolved_match_outcome": True},
-                    "actual": {
-                        "listing_id": listing_uuid,
-                        "intake_id": intake_uuid,
-                        "processing_state": processing_state,
-                        "match_case_outcome": match_case_outcome,
-                        "history_match_outcome": history_outcome,
-                        "target_conflict": target_conflict,
-                        "resolution_basis": "resolved_listing_id",
-                    },
-                    "target_ids": [intake_uuid],
-                }
-            return intake_uuid, None
+    def _candidate_binding_finding(
+        self, tenant_id: str, candidate_uuid: str, evidence: dict[str, Any], creators: dict[str, Any],
+        *, submitted_listing_uuid: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Judge one persisted Candidate against the receipt that created it.
 
-        # Stage 2: unlinked same-source URL match only when no explicit resolved_listing_id exists.
-        if clean_url_sha is None:
-            return None, {
-                "finding_type": "ORPHAN_REFERENCE",
-                "expected": {"intake_exists": True},
-                "actual": {
-                    "intake_exists": False,
-                    "listing_id": listing_uuid,
-                    "canonical_url_sha256_present": False,
-                },
-                "target_ids": [],
-            }
-
-        q_url_conflicts = q_ctx["quarantined_url_conflicts"]
-        if q_url_conflicts:
-            has_unregistered = any(not c["source_registered"] for c in q_url_conflicts)
-            return None, {
-                "finding_type": "MISSING_EVIDENCE" if has_unregistered else "AMBIGUOUS_IDENTITY",
-                "expected": {"no_quarantined_conflicting_intake": True},
-                "actual": {
-                    "listing_id": listing_uuid,
-                    "source_id": listing_source_id,
-                    "resolution_basis": "quarantined_intake_url",
-                    "quarantined_intake_source_ids": sorted(
-                        str(c["source_id"]) for c in q_url_conflicts
-                    ),
-                    "quarantined_finding_ids": _valid_target_ids(
-                        *(c["finding_id"] for c in q_url_conflicts)
-                    ),
-                },
-                "target_ids": [],
-            }
-
-        url_rows = self._execute(
-            "SELECT i.intake_id, i.source_id, i.resolved_listing_id, "
-            "i.processing_state, mc.outcome AS match_case_outcome "
-            "FROM intake.intakes i "
-            "LEFT JOIN identity.match_cases mc "
-            "ON mc.intake_id = i.intake_id AND mc.tenant_id = i.tenant_id "
-            "WHERE i.tenant_id = %s AND i.canonical_url_sha256 = %s",
-            (tenant_id, clean_url_sha),
-            tenant_id=tenant_id,
-        )
-        other_listing_ids: list[str] = []
-        missing_source_ids: list[str] = []
-        same_source_unlinked_ids: list[str] = []
-        unresolved_same_source_ids: list[str] = []
-        unresolved_same_source_ambiguous = False
-        ambiguous_target_conflict_ids: list[str] = []
-        other_source_unlinked_ids: list[str] = []
-        for row in url_rows:
-            raw_uid = row.get("intake_id")
-            uid = _strict_uuid(raw_uid)
-            if uid is None:
-                return None, {
-                    "finding_type": "STATE_MAPPING_CONFLICT",
-                    "expected": {"valid_canonical_intake_uuid": True},
-                    "actual": {
-                        "listing_id": listing_uuid,
-                        "resolution_basis": "canonical_url_sha256",
-                        "invalid_intake_id": _raw_id_for_json(raw_uid),
-                    },
-                    "target_ids": [],
-                }
-            raw_resolved = row.get("resolved_listing_id")
-            if raw_resolved is not None:
-                resolved_uid = _strict_uuid(raw_resolved)
-                if resolved_uid is None:
-                    return None, {
-                        "finding_type": "STATE_MAPPING_CONFLICT",
-                        "expected": {"valid_canonical_resolved_listing_uuid": True},
-                        "actual": {
-                            "listing_id": listing_uuid,
-                            "intake_id": uid,
-                            "invalid_resolved_listing_id": _raw_id_for_json(raw_resolved),
-                            "resolution_basis": "canonical_url_sha256",
-                        },
-                        "target_ids": [uid],
-                    }
-                if resolved_uid != listing_uuid:
-                    other_listing_ids.append(uid)
+        Resume and shadow share this check. The creator's row digests pin the
+        original Listing, Property, Intake, decision and audit trail, so a
+        consistent rewrite of the current rows cannot prove itself.
+        """
+        source_key = (creators["created"].get(("candidate", candidate_uuid)) or {}).get("source_key")
+        issues: list[str] = []
+        rows: dict[str, dict[str, Any]] = {}
+        ids: dict[str, str] = {}
+        binding = creators["bindings"].get(candidate_uuid) or {}
+        for namespace in ("candidate", "promotion", "audit", "outbox"):
+            target_id = candidate_uuid if namespace == "candidate" else (
+                ensure_uuid(source_key, tenant_id=tenant_id, namespace=namespace, preserve_uuid=False)
+                if source_key else None)
+            original = creators["created"].get((namespace, target_id)) if target_id else None
+            if original is None:
+                issues.append(f"{namespace}_creator_proof_missing")
+                if target_id is None:
                     continue
-
-            history = self._intake_transition_history(tenant_id, uid)
-            if history.get("targetConflict"):
-                ambiguous_target_conflict_ids.append(uid)
+            ids[namespace] = target_id
+            _source, table, column = MAPPING_TARGETS[namespace]
+            found = self._execute(f"SELECT * FROM {table} WHERE {column} = %s AND tenant_id = %s",
+                                  (target_id, tenant_id), tenant_id=tenant_id)
+            if not found:
+                issues.append(f"{namespace}_missing")
                 continue
-            declared_raw = history.get("declaredTargetListingUuid")
-            declared_uuid = _strict_uuid(declared_raw) if declared_raw is not None else None
-            if declared_uuid is not None and declared_uuid != listing_uuid:
-                other_listing_ids.append(uid)
-                continue
+            rows[namespace] = found[0]
+            if (original is not None and _mapping_row_sha256(found[0]) != original["created_row_sha256"]
+                    and (namespace not in MUTABLE_EVIDENCE_COLUMNS
+                         or binding.get(f"{namespace}_evidence_sha256") != _evidence_sha256(namespace, found[0]))):
+                issues.append(f"{namespace}_changed")
 
-            src = row.get("source_id")
-            if not isinstance(src, str) or not src.strip() or src != src.strip():
-                missing_source_ids.append(uid)
-            elif src == listing_source_id:
-                processing_state = row.get("processing_state")
-                match_case_outcome = row.get("match_case_outcome")
-                history_outcome = history.get("matchOutcome")
-                if (
-                    match_case_outcome in ("POSSIBLE_MATCH", "QUARANTINED")
-                    or history_outcome in ("POSSIBLE_MATCH", "QUARANTINED")
-                    or processing_state != "READY"
-                ):
-                    unresolved_same_source_ids.append(uid)
-                    if (
-                        match_case_outcome == "POSSIBLE_MATCH"
-                        or history_outcome == "POSSIBLE_MATCH"
-                        or processing_state == "NEEDS_REVIEW"
-                    ):
-                        unresolved_same_source_ambiguous = True
-                else:
-                    same_source_unlinked_ids.append(uid)
-            else:
-                other_source_unlinked_ids.append(uid)
-
-        if missing_source_ids:
-            sorted_missing = sorted(missing_source_ids)
-            return None, {
-                "finding_type": "MISSING_EVIDENCE",
-                "expected": {"intake_source_id": "registered non-empty source_id"},
-                "actual": {
-                    "listing_id": listing_uuid,
-                    "source_id": listing_source_id,
-                    "missing_source_intake_ids": sorted_missing,
-                    "same_source_intake_ids": sorted(same_source_unlinked_ids),
-                    "resolution_basis": "canonical_url_sha256",
-                },
-                "target_ids": sorted_missing,
-            }
-        if ambiguous_target_conflict_ids:
-            sorted_conflicts = sorted(ambiguous_target_conflict_ids)
-            return None, {
-                "finding_type": "AMBIGUOUS_IDENTITY",
-                "expected": {"unambiguous_intake_target": True},
-                "actual": {
-                    "listing_id": listing_uuid,
-                    "source_id": listing_source_id,
-                    "conflicting_target_intake_ids": sorted_conflicts,
-                    "resolution_basis": "canonical_url_sha256",
-                },
-                "target_ids": sorted_conflicts,
-            }
-        if unresolved_same_source_ids:
-            sorted_unresolved = sorted(unresolved_same_source_ids)
-            return None, {
-                "finding_type": "AMBIGUOUS_IDENTITY" if unresolved_same_source_ambiguous else "STATE_MAPPING_CONFLICT",
-                "expected": {"processing_state": "READY", "resolved_match_outcome": True},
-                "actual": {
-                    "listing_id": listing_uuid,
-                    "source_id": listing_source_id,
-                    "unresolved_same_source_intake_ids": sorted_unresolved,
-                    "resolution_basis": "canonical_url_sha256",
-                },
-                "target_ids": sorted_unresolved,
-            }
-        if len(same_source_unlinked_ids) > 1:
-            sorted_same = sorted(same_source_unlinked_ids)
-            return None, {
-                "finding_type": "AMBIGUOUS_IDENTITY",
-                "expected": {"unique_intake_for_listing": True},
-                "actual": {
-                    "listing_id": listing_uuid,
-                    "source_id": listing_source_id,
-                    "matching_intake_ids": sorted_same,
-                    "resolution_basis": "canonical_url_sha256",
-                },
-                "target_ids": sorted_same,
-            }
-        if len(same_source_unlinked_ids) == 1:
-            matched_id = same_source_unlinked_ids[0]
-            if not self._source_registered(listing_source_id):
-                return None, {
-                    "finding_type": "MISSING_EVIDENCE",
-                    "expected": {"listing_source_id": "registered non-empty source_id"},
-                    "actual": {
-                        "listing_id": listing_uuid,
-                        "intake_id": matched_id,
-                        "source_id": listing_source_id,
-                        "resolution_basis": "canonical_url_sha256",
-                    },
-                    "target_ids": [matched_id],
-                }
-            return matched_id, None
-
-        return None, {
-            "finding_type": "ORPHAN_REFERENCE",
-            "expected": {"intake_exists": True},
-            "actual": {
-                "intake_exists": False,
-                "listing_id": listing_uuid,
-                "source_id": listing_source_id,
-                "other_listing_intake_ids": sorted(other_listing_ids),
-                "other_source_intake_ids": sorted(other_source_unlinked_ids),
-                "resolution_basis": "canonical_url_sha256",
-            },
-            "target_ids": [],
+        candidate, promotion = rows.get("candidate", {}), rows.get("promotion", {})
+        audit, payload = rows.get("audit", {}), _decode_json_object(rows.get("outbox", {}).get("payload")) or {}
+        listing_uuid = _strict_uuid(binding.get("listing_id")) or _strict_uuid(candidate.get("source_listing_id"))
+        listings = self._execute(
+            "SELECT l.property_id, l.source_id, l.canonical_url_sha256, p.property_id AS existing_property_id "
+            "FROM expansion.listings l LEFT JOIN identity.properties p "
+            "ON p.property_id = l.property_id AND p.tenant_id = l.tenant_id "
+            "WHERE l.listing_id = %s AND l.tenant_id = %s", (listing_uuid, tenant_id), tenant_id=tenant_id,
+        ) if listing_uuid else []
+        listing = listings[0] if listings else {}
+        property_uuid = _strict_uuid(binding.get("property_id")) or _strict_uuid(listing.get("existing_property_id"))
+        owner_uuid, owner_finding = self._resolve_candidate_intake(
+            evidence, listing_uuid, listing.get("source_id"), listing.get("canonical_url_sha256"),
+        ) if listing else (None, None)
+        expected = {
+            "listing_id": listing_uuid, "property_id": property_uuid,
+            "intake_id": owner_uuid or _strict_uuid(binding.get("intake_id")),
+            "promotion_decision_id": ids.get("promotion"), "audit_event_id": ids.get("audit"),
+            "outbox_event_id": ids.get("outbox"),
         }
+        issues += [issue for issue, wrong in (
+            ("binding_receipts_disagree", candidate_uuid in creators["conflicting"]),
+            ("binding_receipt_changed", bool(binding) and any(
+                binding.get(key) != expected[key] for key in ("promotion_decision_id", "audit_event_id", "outbox_event_id"))),
+            ("submitted_listing_differs", submitted_listing_uuid not in (None, listing_uuid)),
+            ("listing_missing", not listing),
+            ("listing_property_changed", bool(listing) and property_uuid != _strict_uuid(listing.get("existing_property_id"))),
+            ("candidate_listing", bool(candidate) and _strict_uuid(candidate.get("source_listing_id")) != listing_uuid),
+            ("candidate_property", bool(candidate) and _strict_uuid(candidate.get("property_id")) != property_uuid),
+            ("candidate_decision", bool(candidate) and _strict_uuid(candidate.get("promotion_decision_id")) != ids.get("promotion")),
+            ("candidate_status", bool(candidate) and candidate.get("status") in (None, "REJECTED", "SCORING_FAILED")),
+            ("decision_listing", bool(promotion) and _strict_uuid(promotion.get("listing_id")) != listing_uuid),
+            ("decision_property", bool(promotion) and _strict_uuid(promotion.get("property_id")) != property_uuid),
+            ("decision_status", bool(promotion) and promotion.get("status") != "COMPLETED"),
+            ("decision_type", bool(promotion) and promotion.get("decision_type") != "LEGACY_RECONCILED"),
+            ("audit_record", bool(audit) and (
+                audit.get("result") != "SUCCEEDED"
+                or _strict_uuid(audit.get("decision_id")) != ids.get("promotion")
+                or str(audit.get("event_sha256")).strip() != _candidate_audit_sha256(ids.get("audit"), candidate_uuid))),
+            ("outbox_record", "outbox" in rows and (
+                payload.get("candidate_site_id") != candidate_uuid
+                or not _recorded_state(payload.get("status"), ALLOWED_CANDIDATE_STATUS_MAP))),
+        ) if wrong]
+        if not issues and owner_finding is None and not (
+                _strict_uuid(promotion.get("intake_id")) == owner_uuid
+                and _strict_uuid(binding.get("intake_id")) in (None, owner_uuid)):
+            issues.append("decision_intake")
+        if not issues and owner_finding is None:
+            return None
 
-    def _validate_existing_candidate_binding(
-        self,
-        tenant_id: str,
-        candidate_uuid: str,
-        expected_listing_uuid: str,
-        expected_property_uuid: str,
-        listing_source_id: Any,
-        url_sha: str | None,
-        *,
-        expected_decision_uuid: str | None = None,
-        expected_intake_uuid_override: str | None = None,
-        expected_audit_uuid: str | None = None,
-        expected_outbox_uuid: str | None = None,
-        expected_candidate_row_sha256: str | None = None,
-        expected_promotion_row_sha256: str | None = None,
-    ) -> tuple[bool, dict[str, Any] | None]:
-        """Validate persisted candidate_sites <-> promotion_decisions <-> intakes <-> audit/outbox binding."""
-        cand_rows = self._execute(
-            "SELECT * FROM expansion.candidate_sites WHERE candidate_site_id = %s AND tenant_id = %s",
-            (candidate_uuid, tenant_id),
-            tenant_id=tenant_id,
-        )
-        if not cand_rows:
-            return False, None
-
-        c_row = cand_rows[0]
-        raw_c_prop = c_row.get("property_id")
-        raw_c_listing = c_row.get("source_listing_id")
-        raw_c_dec = c_row.get("promotion_decision_id")
-        actual_candidate_property_id = _strict_uuid(raw_c_prop)
-        actual_source_listing_id = _strict_uuid(raw_c_listing)
-        actual_candidate_decision_id = _strict_uuid(raw_c_dec)
-        actual_candidate_status = c_row.get("status")
-
-        promo_rows = (
-            self._execute(
-                "SELECT * FROM expansion.promotion_decisions WHERE promotion_decision_id = %s AND tenant_id = %s",
-                (actual_candidate_decision_id, tenant_id),
-                tenant_id=tenant_id,
-            )
-            if actual_candidate_decision_id is not None
-            else []
-        )
-        p_row = promo_rows[0] if promo_rows else None
-        actual_decision_id = _strict_uuid(p_row.get("promotion_decision_id")) if p_row else None
-        actual_decision_listing_id = _strict_uuid(p_row.get("listing_id")) if p_row else None
-        actual_decision_property_id = _strict_uuid(p_row.get("property_id")) if p_row else None
-        actual_decision_intake_id = _strict_uuid(p_row.get("intake_id")) if p_row else None
-        actual_decision_candidate_id = _strict_uuid(p_row.get("candidate_site_id")) if p_row else None
-        actual_decision_status = p_row.get("status") if p_row else None
-        actual_decision_type = p_row.get("decision_type") if p_row else None
-        actual_decision_migration_ref = p_row.get("migration_ref") if p_row else None
-
-        intake_rows = (
-            self._execute(
-                "SELECT intake_id, source_id, resolved_listing_id FROM intake.intakes "
-                "WHERE intake_id = %s AND tenant_id = %s",
-                (actual_decision_intake_id, tenant_id),
-                tenant_id=tenant_id,
-            )
-            if actual_decision_intake_id is not None
-            else []
-        )
-        i_row = intake_rows[0] if intake_rows else None
-        actual_existing_intake_id = _strict_uuid(i_row.get("intake_id")) if i_row else None
-        listing_exists = bool(
-            self._execute(
-                "SELECT 1 FROM expansion.listings WHERE listing_id = %s AND tenant_id = %s",
-                (expected_listing_uuid, tenant_id),
-                tenant_id=tenant_id,
-            )
-        )
-        property_exists = bool(
-            self._execute(
-                "SELECT 1 FROM identity.properties WHERE property_id = %s AND tenant_id = %s",
-                (expected_property_uuid, tenant_id),
-                tenant_id=tenant_id,
-            )
-        )
-        actual_candidate_row_sha256 = _mapping_row_sha256(c_row)
-        actual_promotion_row_sha256 = _mapping_row_sha256(p_row) if p_row is not None else None
-
-        audit_rows = self._execute(
-            "SELECT audit_event_id, decision_id, result FROM audit.audit_events "
-            "WHERE tenant_id = %s AND resource_type = 'CandidateSite' AND resource_id = %s "
-            "AND event_type = 'CANDIDATE_BACKFILL' AND action = 'BACKFILL'",
-            (tenant_id, candidate_uuid),
-            tenant_id=tenant_id,
-        )
-        audit_ok = any(
-            (audit_uid := _strict_uuid(r.get("audit_event_id"))) is not None
-            and (expected_audit_uuid is None or audit_uid == expected_audit_uuid)
-            and actual_decision_id is not None
-            and _strict_uuid(r.get("decision_id")) == actual_decision_id
-            and r.get("result") == "SUCCEEDED"
-            for r in audit_rows
-        )
-
-        outbox_rows = self._execute(
-            "SELECT outbox_event_id, payload FROM workflow.outbox_events "
-            "WHERE tenant_id = %s AND aggregate_type = 'CandidateSite' AND aggregate_id = %s "
-            "AND event_type = 'CandidateSitePromoted'",
-            (tenant_id, candidate_uuid),
-            tenant_id=tenant_id,
-        )
-        outbox_ok = False
-        for r in outbox_rows:
-            ob_uid = _strict_uuid(r.get("outbox_event_id"))
-            if ob_uid is None or (expected_outbox_uuid is not None and ob_uid != expected_outbox_uuid):
-                continue
-            payload = _decode_json_object(r.get("payload"))
-            if (
-                payload is not None
-                and _strict_uuid(payload.get("candidate_site_id")) == candidate_uuid
-                and isinstance(payload.get("status"), str)
-                and payload["status"].strip() not in ("", "REJECTED", "FAILED")
-            ):
-                outbox_ok = True
-                break
-
-        existing_actual = {
-            "source_listing_id": actual_source_listing_id,
-            "raw_source_listing_id": _raw_id_for_json(raw_c_listing),
-            "candidate_property_id": actual_candidate_property_id,
-            "raw_candidate_property_id": _raw_id_for_json(raw_c_prop),
-            "candidate_status": actual_candidate_status,
-            "candidate_promotion_decision_id": actual_candidate_decision_id,
-            "raw_candidate_promotion_decision_id": _raw_id_for_json(raw_c_dec),
-            "decision_id": actual_decision_id,
-            "decision_listing_id": actual_decision_listing_id,
-            "decision_property_id": actual_decision_property_id,
-            "decision_intake_id": actual_decision_intake_id,
-            "decision_candidate_site_id": actual_decision_candidate_id,
-            "decision_status": actual_decision_status,
-            "decision_type": actual_decision_type,
-            "decision_migration_ref": actual_decision_migration_ref,
-            "existing_intake_id": actual_existing_intake_id,
-            "existing_intake_source_id": i_row.get("source_id") if i_row else None,
-            "existing_intake_resolved_listing_id": _strict_uuid(i_row.get("resolved_listing_id")) if i_row else None,
-            "listing_exists": listing_exists,
-            "property_exists": property_exists,
-            "candidate_row_sha256": actual_candidate_row_sha256,
-            "promotion_row_sha256": actual_promotion_row_sha256,
-            "audit_ok": audit_ok,
-            "outbox_ok": outbox_ok,
+        actual = {
+            "candidate_site_id": candidate_uuid, "issues": issues,
+            "source_listing_id": _raw_id_for_json(candidate.get("source_listing_id")),
+            "candidate_property_id": _raw_id_for_json(candidate.get("property_id")),
+            "candidate_promotion_decision_id": _raw_id_for_json(candidate.get("promotion_decision_id")),
+            "candidate_status": candidate.get("status"),
+            "decision_listing_id": _raw_id_for_json(promotion.get("listing_id")),
+            "decision_property_id": _raw_id_for_json(promotion.get("property_id")),
+            "decision_intake_id": _raw_id_for_json(promotion.get("intake_id")),
+            "decision_status": promotion.get("status"), "decision_type": promotion.get("decision_type"),
+            "audit_result": audit.get("result"), "outbox_status": payload.get("status"),
+            "submitted_listing_id": submitted_listing_uuid,
         }
-
-        expected_intake_uuid, intake_finding = self._resolve_candidate_intake(
-            tenant_id, expected_listing_uuid, listing_source_id, url_sha
-        )
-        effective_expected_intake = (
-            expected_intake_uuid_override if expected_intake_uuid_override is not None else expected_intake_uuid
-        )
-
-        binding_invalid = (
-            not listing_exists
-            or not property_exists
-            or actual_candidate_status in (None, "REJECTED", "SCORING_FAILED")
-            or actual_source_listing_id != expected_listing_uuid
-            or actual_candidate_property_id != expected_property_uuid
-            or actual_candidate_decision_id is None
-            or actual_decision_id is None
-            or actual_decision_id != actual_candidate_decision_id
-            or (expected_decision_uuid is not None and actual_decision_id != expected_decision_uuid)
-            or (p_row is not None and p_row.get("candidate_site_id") is not None and actual_decision_candidate_id != candidate_uuid)
-            or actual_decision_listing_id != expected_listing_uuid
-            or actual_decision_property_id != expected_property_uuid
-            or actual_decision_status != "COMPLETED"
-            or actual_decision_type != "LEGACY_RECONCILED"
-            or not isinstance(actual_decision_migration_ref, str)
-            or not actual_decision_migration_ref.strip()
-            or (expected_candidate_row_sha256 is not None and actual_candidate_row_sha256 != expected_candidate_row_sha256)
-            or (expected_promotion_row_sha256 is not None and actual_promotion_row_sha256 != expected_promotion_row_sha256)
-            or not audit_ok
-            or not outbox_ok
-        )
-        if binding_invalid:
-            return True, {
-                "finding_type": "STATE_MAPPING_CONFLICT",
-                "expected": {
-                    "listing_id": expected_listing_uuid,
-                    "property_id": expected_property_uuid,
-                    "intake_id": effective_expected_intake,
-                    "promotion_decision_id": expected_decision_uuid or actual_candidate_decision_id,
-                    "decision_status": "COMPLETED",
-                    "decision_type": "LEGACY_RECONCILED",
-                    "audit_event_id": expected_audit_uuid,
-                    "outbox_event_id": expected_outbox_uuid,
-                    "candidate_row_sha256": expected_candidate_row_sha256,
-                    "promotion_row_sha256": expected_promotion_row_sha256,
-                    "audit_ok": True,
-                    "outbox_ok": True,
-                },
-                "actual": existing_actual,
-                "target_ids": _valid_target_ids(candidate_uuid, actual_decision_id, expected_decision_uuid),
-            }
-
-        if expected_intake_uuid is None:
-            assert intake_finding is not None
-            return True, {
-                "finding_type": intake_finding["finding_type"],
-                "expected": intake_finding["expected"],
-                "actual": {**intake_finding["actual"], "existing_binding": existing_actual},
-                "target_ids": _valid_target_ids(
-                    candidate_uuid, actual_decision_id, *(intake_finding.get("target_ids") or [])
-                ),
-            }
-
-        if (
-            (expected_intake_uuid_override is not None and expected_intake_uuid != expected_intake_uuid_override)
-            or actual_decision_intake_id != effective_expected_intake
-            or actual_existing_intake_id != effective_expected_intake
-        ):
-            return True, {
-                "finding_type": "STATE_MAPPING_CONFLICT",
-                "expected": {
-                    "listing_id": expected_listing_uuid,
-                    "property_id": expected_property_uuid,
-                    "intake_id": effective_expected_intake,
-                },
-                "actual": existing_actual,
-                "target_ids": _valid_target_ids(
-                    candidate_uuid,
-                    actual_decision_id,
-                    actual_decision_intake_id,
-                    expected_intake_uuid,
-                    expected_intake_uuid_override,
-                ),
-            }
-
-        return True, None
+        target_ids = _valid_target_ids(candidate_uuid, *ids.values(), expected["intake_id"])
+        if issues:
+            return {"finding_type": "STATE_MAPPING_CONFLICT", "expected": expected, "actual": {
+                **actual, **({"attribution": owner_finding["actual"]} if owner_finding else {})}, "target_ids": target_ids}
+        return {**owner_finding, "actual": {**owner_finding["actual"], "existing_binding": actual},
+                "target_ids": _valid_target_ids(*target_ids, *owner_finding["target_ids"])}
 
     def apply_schema(self) -> None:
         """Apply the ordered PostgreSQL upgrade schema if it doesn't exist."""
@@ -1803,7 +1624,7 @@ class IntakeMigrator:
             if len(input_tenants) != 1 or any("tenantId" in errors for _, errors in normalized_inputs):
                 raise ValueError("An explicit valid tenant partition is required")
             target_tenant = input_tenants.pop()
-        legacy_intakes = []
+        submitted_intakes, legacy_intakes = legacy_intakes, []
         try:
             self._begin_mapping(target_tenant)
             registered_parser = self.register_sources_and_parsers(
@@ -1812,65 +1633,68 @@ class IntakeMigrator:
 
             reconciled_count = 0
             skipped_count = 0
-            quarantined_count = 0
-            findings_count = 0
-            intake_quarantined = 0
-            intake_excluded = 0
-            for row, errors in normalized_inputs:
+            tally = {"findings": 0, "quarantined": 0}
+            dispositions: dict[str, dict[str, list[str]]] = {kind: {} for kind in RECORD_NAMESPACES}
+            creators = self._creator_records(target_tenant)
+
+            def settle(kind: str, key: str, outcome: str) -> None:
+                dispositions[kind].setdefault(key, []).append(outcome)
+
+            def report(**finding: Any) -> None:
+                tally["findings"] += 1
+                self._create_finding(tenant_id=target_tenant, **finding)
+
+            def quarantine(kind: str, key: str, *, severity: str = "BLOCKING", target_ids: Any = (), **finding: Any) -> None:
+                settle(kind, key, "quarantined")
+                tally["quarantined"] += 1
+                report(severity=severity, target_ids=list(target_ids), **finding)
+
+            # Originals this partition must not load, but which name their Listing.
+            unmigrated: list[dict[str, Any]] = []
+            for original, (row, errors) in zip(submitted_intakes, normalized_inputs, strict=True):
                 # Exclude only on unambiguous scope, before saving unrelated history
                 # failures into this tenant's findings. Missing/conflicting scope
                 # still fails closed rather than being hidden by a source filter.
                 foreign_tenant = "tenantId" not in errors and str(uuid.UUID(row["tenantId"])) != target_tenant
-                foreign_source = _source_partition_excluded(source_id, row.get("sourceId"), errors)
-                if foreign_tenant or foreign_source:
-                    intake_excluded += 1
-                    continue
-                if not errors:
-                    legacy_intakes.append(row)
-                    continue
-                if errors:
-                    intake_quarantined += 1
-                    quarantined_count += 1
-                    findings_count += 1
-                    finding_type = "INVALID_SCOPE" if "INVALID_SCOPE" in errors.values() else next(iter(errors.values()))
-                    self._create_finding(
-                        tenant_id=target_tenant, source_kind="legacy_intake",
-                        source_id=str(row.get("id") or "unknown-intake"), target_ids=[],
-                        finding_type=finding_type, severity="BLOCKING",
+                key = _record_key(target_tenant, "intakes", original, row.get("id"), foreign=foreign_tenant)
+                if foreign_tenant:
+                    settle("intakes", key, "excluded")
+                elif _source_partition_excluded(source_id, row.get("sourceId"), errors):
+                    settle("intakes", key, "excluded")
+                    unmigrated.append(_intake_source_history(row, target_tenant))
+                elif errors:
+                    quarantine(
+                        "intakes", key, source_kind="legacy_intake", source_id=str(row.get("id") or "unknown-intake"),
+                        finding_type="INVALID_SCOPE" if "INVALID_SCOPE" in errors.values() else next(iter(errors.values())),
                         expected={"valid_source_history_and_scope": True},
-                        actual={
-                            "invalid_fields": errors,
-                            "source_history": _quarantined_intake_source_history(row, target_tenant),
-                        },
+                        actual={"invalid_fields": errors, "source_history": _intake_source_history(row, target_tenant)},
                     )
+                else:
+                    legacy_intakes.append(row)
 
             # Normalize the two legacy resource forms once, before either can
             # contribute address/source facts to another record's pre-pass.
             listing_to_address: dict[str, Any] = {}
-            listing_to_month: dict[str, str | None] = {}
             listing_owners: dict[str, tuple[Any, str]] = {}
-            intake_resolved_listings: dict[str, str] = {}
-            scoped_listings: list[tuple[Any, Any, str]] = []
-            scoped_candidates: list[tuple[Any, Any, str | None]] = []
-            resource_excluded = {"legacy_listing": 0, "legacy_candidate": 0}
-            resource_quarantined = {"legacy_listing": 0, "legacy_candidate": 0}
-            resource_mapped_records = {"legacy_listing": 0, "legacy_candidate": 0}
+            scoped_listings: list[tuple[Any, Any, str, str]] = []
+            scoped_candidates: list[tuple[Any, Any, str | None, str]] = []
 
-            for kind, records in (("legacy_listing", legacy_listings), ("legacy_candidate", legacy_candidates)):
+            for kind, records in (("listings", legacy_listings), ("candidates", legacy_candidates)):
                 for record in records:
-                    is_listing = kind == "legacy_listing"
+                    is_listing = kind == "listings"
                     listing = record if is_listing else get_val(record, "listing")
                     candidate = None if is_listing else get_val(record, "candidate_site")
                     address = None if is_listing else get_val(record, "address")
                     resource_source, foreign, errors = _legacy_resource_scope(
                         target_tenant, *((record,) if is_listing else (record, listing, candidate, address)),
                     )
-                    if foreign:
-                        resource_excluded[kind] += 1
-                        continue
                     record_id = (get_val(listing, "listing_id") or get_val(listing, "id")) if is_listing else (
                         get_val(candidate, "candidate_site_id") or get_val(record, "id")
                     )
+                    key = _record_key(target_tenant, kind, record, record_id, foreign=foreign)
+                    if foreign:
+                        settle(kind, key, "excluded")
+                        continue
                     listing_refs = [get_val(listing, "listing_id"), get_val(listing, "id")]
                     address_refs = [get_val(listing, name) for name in ("address_id", "addressId") if get_val(listing, name)]
                     if not is_listing:
@@ -1936,99 +1760,72 @@ class IntakeMigrator:
                         listing_owners.setdefault(self._map_key("listing", listing_id), (record, resource_source))
                     excluded_source = _source_partition_excluded(source_id, resource_source, errors)
                     if excluded_source:
-                        resource_excluded[kind] += 1
+                        settle(kind, key, "excluded")
                         continue
                     if not errors and resource_source is not None and not self._execute(
                         "SELECT source_id FROM intake.source_registry WHERE source_id = %s", (resource_source,),
                     ):
                         errors["sourceId"] = "MISSING_EVIDENCE"
                     if errors:
-                        findings_count += 1
-                        quarantined_count += 1
-                        resource_quarantined[kind] += 1
-                        self._create_finding(
-                            tenant_id=target_tenant, source_kind=kind,
-                            source_id=str(record_id or "unknown-resource"), target_ids=[],
+                        quarantine(
+                            kind, key, source_kind=f"legacy_{kind[:-1]}", source_id=str(record_id or "unknown-resource"),
                             finding_type="INVALID_SCOPE" if "INVALID_SCOPE" in errors.values() else next(iter(errors.values())),
-                            severity="BLOCKING", expected={"consistent_recorded_scope_and_owner": True},
+                            expected={"consistent_recorded_scope_and_owner": True},
                             actual={"invalid_fields": errors},
                         )
                         continue
                     if is_listing:
-                        scoped_listings.append((record, record_id, resource_source))
+                        scoped_listings.append((record, record_id, resource_source, key))
                     else:
-                        scoped_candidates.append((record, listing_id, resource_source))
+                        scoped_candidates.append((record, listing_id, resource_source, key))
 
-            for draft, lst_id, _ in scoped_candidates:
+            for draft, lst_id, _, _ in scoped_candidates:
                 addr = get_val(draft, "address")
                 if lst_id and addr:
                     listing_to_address[self._map_key("listing", lst_id)] = addr
 
-            in_partition_listing_months: dict[str, set[str]] = {}
+            # A record's partition month is its original Intake's, also when a resume
+            # submits only the Listing or Candidate.
+            recorded = self._load_intake_evidence(target_tenant, creators) if resume or month else {"persisted": {}}
+            claimed_months = {listing_id: set(months) for listing_id, months in creators["listing_months"].items()}
+            bound_intakes = [(binding.get("listing_id"), binding.get("intake_id")) for binding in creators["bindings"].values()]
+            for listing_id, intake_id in (
+                *((item["explicit"], raw_id) for raw_id, item in recorded["persisted"].items()), *bound_intakes,
+            ):
+                item = recorded["persisted"].get(intake_id)
+                if listing_id and item and item["month"]:
+                    claimed_months.setdefault(listing_id, set()).add(item["month"])
+
+            def record_month(listing_uuid: str, own_date: Any) -> str | None:
+                claimed = claimed_months.get(listing_uuid, set())
+                if month in claimed:
+                    return month
+                return _partition_month(own_date) or min(claimed, default=None)
+
             intake_address_candidates: dict[str, list[tuple[str, dict[str, Any]]]] = {}
             newly_created_resolved_listings: dict[str, str] = {}
             for intake in legacy_intakes:
-                if str(uuid.UUID(intake["tenantId"])) != target_tenant:
-                    continue
-                i_source = intake["sourceId"]
-                i_date_str = intake["submittedAt"]
-                i_month = _partition_month(i_date_str)
                 target_info = _extract_intake_target(intake, target_tenant)
                 lst_uuid = target_info["declared_target_uuid"]
-                if not lst_uuid:
+                i_month = _partition_month(intake["submittedAt"])
+                if (not target_info["is_explicit_resolved"] or not self._source_registered(intake["sourceId"])
+                        or month not in (None, i_month)):
                     continue
-                intake_uuid = ensure_uuid(
-                    intake.get("id"),
-                    tenant_id=target_tenant,
-                    namespace="intake",
-                    preserve_uuid=False,
-                )
-                in_source_scope = self._source_registered(i_source)
-                in_month_scope = month is None or (i_month is not None and i_month == month)
-                if in_source_scope and in_month_scope and target_info["is_explicit_resolved"]:
-                    if intake_uuid:
-                        intake_resolved_listings[intake_uuid] = lst_uuid
-                    if i_month:
-                        in_partition_listing_months.setdefault(lst_uuid, set()).add(i_month)
-                    # A match target may belong to another source. Its observation
-                    # cannot redefine the existing Listing's own source identity.
-                    parsed = intake.get("parsedFields") or {}
-                    if parsed.get("address"):
-                        intake_address_candidates.setdefault(lst_uuid, []).append(
-                            (
-                                intake_uuid or "",
-                                {
-                                    "normalized_address": parsed.get("address"),
-                                    "raw_address": parsed.get("address"),
-                                    "latitude": parsed.get("latitude"),
-                                    "longitude": parsed.get("longitude"),
-                                },
-                            )
-                        )
-
-            for lst_uuid, months in in_partition_listing_months.items():
-                listing_to_month[lst_uuid] = min(months)
+                claimed_months.setdefault(lst_uuid, set()).add(i_month)
+                # A match target may belong to another source. Its observation
+                # cannot redefine the existing Listing's own source identity.
+                parsed = intake.get("parsedFields")
+                if isinstance(parsed, dict) and parsed.get("address"):
+                    intake_address_candidates.setdefault(lst_uuid, []).append((
+                        ensure_uuid(intake["id"], tenant_id=target_tenant, namespace="intake", preserve_uuid=False),
+                        {"normalized_address": parsed.get("address"), "raw_address": parsed.get("address"),
+                         "latitude": parsed.get("latitude"), "longitude": parsed.get("longitude")},
+                    ))
             for lst_uuid, candidates in intake_address_candidates.items():
                 if lst_uuid not in listing_to_address:
                     listing_to_address[lst_uuid] = min(candidates, key=lambda item: item[0])[1]
 
-            processed_intake_uuids: list[str] = []
-            processed_listing_uuids: list[str] = []
-            processed_candidate_uuids: list[str] = []
-            attempted_intake_uuids: set[str] = set()
-            attempted_listing_uuids: set[str] = set()
-            attempted_candidate_uuids: set[str] = set()
             candidate_bindings: dict[str, dict[str, str]] = {}
-
-            # Load prior persisted candidate bindings from active proofs of this batch
-            # so resume=True can validate against original attribution evidence.
-            prior_candidate_bindings: dict[str, dict[str, str]] = {}
-            for _proof in self._mapping_proofs(target_tenant, self.migration_ref):
-                if _proof["actual"].get("rollback_disposition") == "ROLLED_BACK":
-                    continue
-                for _cid, _binding in (_proof["expected"].get("candidate_bindings") or {}).items():
-                    if isinstance(_binding, dict):
-                        prior_candidate_bindings[_cid] = _binding
 
             # 1. Backfill Intakes
             for legacy_intake in legacy_intakes:
@@ -2038,100 +1835,58 @@ class IntakeMigrator:
                 i_date_str = legacy_intake["submittedAt"]
                 i_month = _partition_month(i_date_str)
                 target_info = _extract_intake_target(legacy_intake, i_tenant)
+                record_key = _record_key(i_tenant, "intakes", legacy_intake, l_id)
 
-                if not self._execute("SELECT source_id FROM intake.source_registry WHERE source_id = %s", (i_source,)):
-                    findings_count += 1
-                    quarantined_count += 1
-                    intake_quarantined += 1
-                    unreg_uid = ensure_uuid(
-                        l_id, tenant_id=i_tenant, namespace="intake", preserve_uuid=False
-                    )
-                    if unreg_uid:
-                        attempted_intake_uuids.add(unreg_uid)
-                    self._create_finding(
-                        tenant_id=i_tenant, source_kind="legacy_intake", source_id=l_id,
-                        target_ids=[], finding_type="MISSING_EVIDENCE", severity="BLOCKING",
-                        expected={"registered_source": True},
-                        actual={
-                            "source_id": i_source,
-                            "source_history": _quarantined_intake_source_history(legacy_intake, i_tenant),
-                        },
+                if not self._source_registered(i_source):
+                    quarantine(
+                        "intakes", record_key, source_kind="legacy_intake", source_id=l_id,
+                        finding_type="MISSING_EVIDENCE", expected={"registered_source": True},
+                        actual={"source_id": i_source, "source_history": _intake_source_history(legacy_intake, i_tenant)},
                     )
                     continue
-                if month:
-                    if not i_month or i_month != month:
-                        findings_count += 1
-                        quarantined_count += 1
-                        oom_uid = ensure_uuid(
-                            l_id, tenant_id=i_tenant, namespace="intake", preserve_uuid=False
-                        )
-                        if oom_uid:
-                            attempted_intake_uuids.add(oom_uid)
-                        self._create_finding(
-                            tenant_id=i_tenant,
-                            source_kind="snapshot",
-                            source_id=l_id,
-                            target_ids=[],
-                            finding_type="INVALID_SCOPE",
-                            severity="WARNING",
-                            expected={"month_partition": month},
-                            actual={"month_partition": i_month},
-                        )
-                        intake_quarantined += 1
-                        continue
+                if month and i_month != month:
+                    quarantine(
+                        "intakes", record_key, source_kind="snapshot", source_id=l_id, finding_type="INVALID_SCOPE",
+                        severity="WARNING", expected={"month_partition": month},
+                        actual={"month_partition": i_month,
+                                "source_history": _intake_source_history(legacy_intake, i_tenant)},
+                    )
+                    continue
 
                 intake_uuid = self._map_key("intake", l_id)
-                attempted_intake_uuids.add(intake_uuid)
+                conflict = self._mapping_conflict("intake", l_id)
+                if conflict == "target_missing" or (conflict and not resume):
+                    self._mapping_reported.add(("intake", l_id))
+                    quarantine(
+                        "intakes", record_key, source_kind="legacy_intake", source_id=l_id, target_ids=[intake_uuid],
+                        finding_type="STATE_MAPPING_CONFLICT", expected={"original_target_unchanged": True},
+                        actual={"issues": [conflict]},
+                    )
+                    continue
 
                 if resume:
-                    existing_intake = self._execute(
-                        "SELECT intake_id, source_id, resolved_listing_id FROM intake.intakes "
-                        "WHERE intake_id = %s AND tenant_id = %s",
-                        (intake_uuid, i_tenant), tenant_id=i_tenant,
-                    )
-                    if existing_intake and existing_intake[0]["source_id"] != i_source:
-                        findings_count += 1
-                        quarantined_count += 1
-                        intake_quarantined += 1
-                        self._create_finding(tenant_id=i_tenant, source_kind="legacy_intake", source_id=l_id,
-                            target_ids=[intake_uuid], finding_type="STATE_MAPPING_CONFLICT", severity="BLOCKING",
-                            expected={"source_id": existing_intake[0]["source_id"]}, actual={"source_id": i_source})
-                        continue
-                    if existing_intake:
-                        raw_existing_resolved = existing_intake[0].get("resolved_listing_id")
-                        existing_resolved_uuid = (
-                            _strict_uuid(raw_existing_resolved) if raw_existing_resolved is not None else None
-                        )
-                        if raw_existing_resolved is not None and existing_resolved_uuid is None:
-                            findings_count += 1
-                            quarantined_count += 1
-                            intake_quarantined += 1
-                            self._create_finding(
-                                tenant_id=i_tenant, source_kind="legacy_intake", source_id=l_id,
-                                target_ids=[intake_uuid], finding_type="STATE_MAPPING_CONFLICT", severity="BLOCKING",
-                                expected={"valid_canonical_resolved_listing_uuid": True},
-                                actual={"invalid_resolved_listing_id": _raw_id_for_json(raw_existing_resolved)},
-                            )
-                            continue
-                        if (
-                            target_info["is_explicit_resolved"]
-                            and existing_resolved_uuid is not None
-                            and existing_resolved_uuid != target_info["declared_target_uuid"]
-                        ):
-                            findings_count += 1
-                            quarantined_count += 1
-                            intake_quarantined += 1
-                            self._create_finding(
-                                tenant_id=i_tenant, source_kind="legacy_intake", source_id=l_id,
-                                target_ids=[intake_uuid], finding_type="STATE_MAPPING_CONFLICT", severity="BLOCKING",
-                                expected={"resolved_listing_id": target_info["declared_target_uuid"]},
-                                actual={"resolved_listing_id": existing_resolved_uuid},
+                    existing = recorded["persisted"].get(intake_uuid)
+                    if existing is not None:
+                        # The stored original must still hold, and still be what was submitted.
+                        issues = [*existing["drift"], *(
+                            ["submitted_source_differs"] if existing["sources"] != {i_source} else [])]
+                        if target_info["is_explicit_resolved"] and (
+                                existing["targets"] - {target_info["declared_target_uuid"]}):
+                            issues.append("submitted_target_differs")
+                        if issues:
+                            self._mapping_reported.add(("intake", l_id))
+                            quarantine(
+                                "intakes", record_key, source_kind="legacy_intake", source_id=l_id,
+                                target_ids=[intake_uuid], finding_type="STATE_MAPPING_CONFLICT",
+                                expected={"source_id": sorted(map(str, existing["sources"])),
+                                          "resolved_listing_id": sorted(existing["targets"])},
+                                actual={"issues": issues, "source_id": i_source,
+                                        "resolved_listing_id": target_info["declared_target_uuid"]},
                             )
                             continue
                         self._accept_mapping("intake", l_id)
                         skipped_count += 1
-                        if intake_uuid not in processed_intake_uuids:
-                            processed_intake_uuids.append(intake_uuid)
+                        settle("intakes", record_key, "mapped")
                         continue
 
                 self._execute("SELECT 1", tenant_id=i_tenant)
@@ -2145,9 +1900,7 @@ class IntakeMigrator:
                 migration_time = datetime.now(UTC).isoformat()
 
                 if not url:
-                    findings_count += 1
-                    self._create_finding(
-                        tenant_id=i_tenant,
+                    report(
                         source_kind="legacy_listing",
                         source_id=l_id,
                         target_ids=[intake_uuid],
@@ -2218,21 +1971,7 @@ class IntakeMigrator:
                         corr_id,
                         self.migration_ref,
                         json.dumps({
-                            "source_history": {
-                                **{
-                                    key: legacy_intake.get(key)
-                                    for key in (
-                                        "id", "tenantId", "stage", "submittedAt", "submittedBy",
-                                        "intakeMethod", "version", "sourcePolicyState",
-                                        "originalUrl", "canonicalUrl", "sourceId",
-                                    )
-                                },
-                                "declaredTargetListingId": target_info["declared_target_id"],
-                                "declaredTargetListingUuid": target_info["declared_target_uuid"],
-                                "matchOutcome": target_info["match_outcome"],
-                                "targetIsExplicitResolved": target_info["is_explicit_resolved"],
-                                "targetConflict": target_info["target_conflict"],
-                            },
+                            "source_history": _intake_source_history(legacy_intake, i_tenant),
                             "target_version": 1,
                             "execution_actor": "migration_worker",
                         }),
@@ -2267,14 +2006,13 @@ class IntakeMigrator:
                     ))
                     and _historical_time(legacy_intake.get("capturedAt"))
                     and _historical_time(legacy_intake.get("observedAt"))
-                    and legacy_intake.get("captureMethod") in {"SERVER_RETRIEVAL", "OPERATOR_UPLOAD", "APPROVED_FEED", "MANUAL_ENTRY"}
+                    and _recorded_state(legacy_intake.get("captureMethod"), {"SERVER_RETRIEVAL", "OPERATOR_UPLOAD", "APPROVED_FEED", "MANUAL_ENTRY"})
                     and all(isinstance(legacy_intake.get(key), str) and legacy_intake[key].strip()
                             for key in ("mediaType", "retentionClass", "encryptionKeyRef"))
                 )
                 if not snapshot_valid:
-                    findings_count += 1
-                    self._create_finding(
-                        tenant_id=i_tenant, source_kind="snapshot", source_id=l_id,
+                    report(
+                        source_kind="snapshot", source_id=l_id,
                         target_ids=[intake_uuid],
                         finding_type="CHECKSUM_MISMATCH" if checksum_conflict else "MISSING_EVIDENCE",
                         severity="BLOCKING", expected={"raw_evidence_and_provenance": True},
@@ -2356,9 +2094,7 @@ class IntakeMigrator:
                                 created_mapping=("parser_run", l_id),
                             )
                         else:
-                            findings_count += 1
-                            self._create_finding(
-                                tenant_id=i_tenant,
+                            report(
                                 source_kind="parser_release",
                                 source_id=l_id,
                                 target_ids=[intake_uuid],
@@ -2477,35 +2213,26 @@ class IntakeMigrator:
                     # Do not invent an approver or an APPROVED match_decision.
 
                 reconciled_count += 1
-                processed_intake_uuids.append(intake_uuid)
+                settle("intakes", record_key, "mapped")
 
             # 2. Backfill Listings
-            for legacy_lst, l_id, i_source in scoped_listings:
+            listing_dates: dict[str, Any] = {}
+            for legacy_lst, l_id, i_source, record_key in scoped_listings:
                 listing_uuid = self._map_key("listing", l_id)
-                attempted_listing_uuids.add(listing_uuid)
                 i_tenant = target_tenant
-
-                lst_month = listing_to_month.get(listing_uuid)
-                if not lst_month:
-                    date_str = (
-                        get_val(legacy_lst, "submittedAt")
-                        or get_val(legacy_lst, "submitted_at")
-                        or get_val(legacy_lst, "observedAt")
-                        or get_val(legacy_lst, "observed_at")
-                        or get_val(legacy_lst, "firstSeenAt")
-                    )
-                    lst_month = _partition_month(date_str)
-                    if lst_month:
-                        listing_to_month[listing_uuid] = lst_month
+                listing_dates[listing_uuid] = (
+                    get_val(legacy_lst, "submittedAt")
+                    or get_val(legacy_lst, "submitted_at")
+                    or get_val(legacy_lst, "observedAt")
+                    or get_val(legacy_lst, "observed_at")
+                    or get_val(legacy_lst, "firstSeenAt")
+                )
+                lst_month = record_month(listing_uuid, listing_dates[listing_uuid])
 
                 if month:
                     if not lst_month or lst_month != month:
-                        findings_count += 1
-                        quarantined_count += 1
-                        resource_quarantined["legacy_listing"] += 1
-                        self._create_finding(
-                            tenant_id=i_tenant,
-                            source_kind="legacy_listing",
+                        quarantine(
+                            "listings", record_key, source_kind="legacy_listing",
                             source_id=l_id,
                             target_ids=[listing_uuid],
                             finding_type="INVALID_SCOPE",
@@ -2515,27 +2242,35 @@ class IntakeMigrator:
                         )
                         continue
 
+                conflict = self._mapping_conflict("listing", l_id)
+                if conflict:
+                    self._mapping_reported.add(("listing", l_id))
+                    quarantine(
+                        "listings", record_key, source_kind="legacy_listing", source_id=l_id, target_ids=[listing_uuid],
+                        finding_type="STATE_MAPPING_CONFLICT", expected={"original_target_unchanged": True},
+                        actual={"issues": [conflict]},
+                    )
+                    continue
+
                 if resume:
-                    check_exists = "SELECT listing_id, source_id FROM expansion.listings WHERE listing_id = %s AND tenant_id = %s"
+                    check_exists = "SELECT listing_id, source_id, property_id FROM expansion.listings WHERE listing_id = %s AND tenant_id = %s"
                     existing = self._execute(check_exists, (listing_uuid, i_tenant), tenant_id=i_tenant)
                     if existing and existing[0]["source_id"] != i_source:
-                        findings_count += 1
-                        quarantined_count += 1
-                        resource_quarantined["legacy_listing"] += 1
-                        self._create_finding(
-                            tenant_id=i_tenant, source_kind="legacy_listing", source_id=l_id,
+                        quarantine(
+                            "listings", record_key, source_kind="legacy_listing", source_id=l_id,
                             target_ids=[listing_uuid], finding_type="STATE_MAPPING_CONFLICT", severity="BLOCKING",
                             expected={"source_id": existing[0]["source_id"]}, actual={"source_id": i_source},
                         )
                         continue
                     if existing:
                         errors = self._native_revision_errors(i_tenant, listing_uuid)
+                        original_property = ensure_uuid(l_id, tenant_id=i_tenant, namespace="property", preserve_uuid=False)
+                        if (("property", original_property) in creators["created"]
+                                and _strict_uuid(existing[0]["property_id"]) != original_property):
+                            errors.append({"field": "property_id", "code": "ORIGINAL_PROPERTY_OWNER_CHANGED"})
                         if errors:
-                            findings_count += 1
-                            quarantined_count += 1
-                            resource_quarantined["legacy_listing"] += 1
-                            self._create_finding(
-                                tenant_id=i_tenant, source_kind="legacy_listing", source_id=l_id,
+                            quarantine(
+                                "listings", record_key, source_kind="legacy_listing", source_id=l_id,
                                 target_ids=[listing_uuid], finding_type="STATE_MAPPING_CONFLICT", severity="BLOCKING",
                                 expected={"native_current_revision": "readable original native material and fingerprint"},
                                 actual={"errors": errors},
@@ -2543,9 +2278,7 @@ class IntakeMigrator:
                             continue
                         skipped_count += 1
                         self._accept_mapping("listing", l_id)
-                        if listing_uuid not in processed_listing_uuids:
-                            processed_listing_uuids.append(listing_uuid)
-                        resource_mapped_records["legacy_listing"] += 1
+                        settle("listings", record_key, "mapped")
                         continue
 
                 self._execute("SELECT 1", tenant_id=i_tenant)
@@ -2591,12 +2324,8 @@ class IntakeMigrator:
                             if observed[name] != normalized_vals[name]:
                                 alias_conflicts.append(name)
                 except ValidationError as exc:
-                    findings_count += 1
-                    quarantined_count += 1
-                    resource_quarantined["legacy_listing"] += 1
-                    self._create_finding(
-                        tenant_id=i_tenant,
-                        source_kind="legacy_listing",
+                    quarantine(
+                        "listings", record_key, source_kind="legacy_listing",
                         source_id=l_id,
                         target_ids=[listing_uuid],
                         finding_type="STATE_MAPPING_CONFLICT",
@@ -2607,11 +2336,8 @@ class IntakeMigrator:
                     )
                     continue
                 if alias_conflicts:
-                    findings_count += 1
-                    quarantined_count += 1
-                    resource_quarantined["legacy_listing"] += 1
-                    self._create_finding(
-                        tenant_id=i_tenant, source_kind="legacy_listing", source_id=l_id,
+                    quarantine(
+                        "listings", record_key, source_kind="legacy_listing", source_id=l_id,
                         target_ids=[listing_uuid], finding_type="STATE_MAPPING_CONFLICT", severity="BLOCKING",
                         expected={"material_aliases": "agreeing recorded facts"},
                         actual={"conflicting_fields": sorted(set(alias_conflicts))},
@@ -2634,22 +2360,16 @@ class IntakeMigrator:
                         raise ValueError("CONFLICTING_RECORDED_URL_IDENTITIES")
                     url_sha = next(iter(url_hashes)) if url_hashes else None
                 except ValueError:
-                    findings_count += 1
-                    quarantined_count += 1
-                    resource_quarantined["legacy_listing"] += 1
-                    self._create_finding(
-                        tenant_id=i_tenant, source_kind="legacy_listing", source_id=l_id,
+                    quarantine(
+                        "listings", record_key, source_kind="legacy_listing", source_id=l_id,
                         target_ids=[listing_uuid], finding_type="STATE_MAPPING_CONFLICT", severity="BLOCKING",
                         expected={"sourceUrl": "supported original native URL identity"},
                         actual={"sourceUrl": "UNSUPPORTED_URL_IDENTITY"},
                     )
                     continue
                 if source_listing_id is None and url_sha is None:
-                    findings_count += 1
-                    quarantined_count += 1
-                    resource_quarantined["legacy_listing"] += 1
-                    self._create_finding(
-                        tenant_id=i_tenant, source_kind="legacy_listing", source_id=l_id,
+                    quarantine(
+                        "listings", record_key, source_kind="legacy_listing", source_id=l_id,
                         target_ids=[listing_uuid], finding_type="MISSING_EVIDENCE", severity="BLOCKING",
                         expected={"listing_identity": "recorded provider key or supported source URL"},
                         actual={"listing_identity": "MISSING"},
@@ -2668,11 +2388,8 @@ class IntakeMigrator:
                 mapped_states = [lifecycle_mapping.get(state.lower()) if isinstance(state, str) else None for state in states]
                 lifecycle_state = mapped_states[0] if mapped_states and len(set(mapped_states)) == 1 else None
                 if lifecycle_state is None:
-                    findings_count += 1
-                    quarantined_count += 1
-                    resource_quarantined["legacy_listing"] += 1
-                    self._create_finding(
-                        tenant_id=i_tenant, source_kind="legacy_listing", source_id=l_id,
+                    quarantine(
+                        "listings", record_key, source_kind="legacy_listing", source_id=l_id,
                         target_ids=[listing_uuid], finding_type="STATE_MAPPING_CONFLICT", severity="BLOCKING",
                         expected={"listing_status": "recorded supported aggregate/workflow state"},
                         actual={"listing_status": "UNSUPPORTED_MAPPING"},
@@ -2810,9 +2527,8 @@ class IntakeMigrator:
                     (i_tenant, addr_fingerprint, prop_uuid), tenant_id=i_tenant,
                 )
                 if same_address:
-                    findings_count += 1
-                    self._create_finding(
-                        tenant_id=i_tenant, source_kind="identity", source_id=l_id,
+                    report(
+                        source_kind="identity", source_id=l_id,
                         target_ids=[listing_uuid, prop_uuid, *sorted({str(r["property_id"]) for r in same_address})],
                         finding_type="AMBIGUOUS_IDENTITY", severity="BLOCKING",
                         expected={"physical_owner": "existing identity review before sharing or merging"},
@@ -2850,10 +2566,8 @@ class IntakeMigrator:
                         tenant_id=i_tenant,
                     )
                     if not check_to:
-                        findings_count += 1
-                        quarantined_count += 1
-                        self._create_finding(
-                            tenant_id=i_tenant,
+                        tally["quarantined"] += 1
+                        report(
                             source_kind="legacy_listing",
                             source_id=l_id,
                             target_ids=[listing_uuid, to_prop_uuid],
@@ -2884,8 +2598,7 @@ class IntakeMigrator:
                             created_mapping=("redirect", l_id),
                         )
 
-                processed_listing_uuids.append(listing_uuid)
-                resource_mapped_records["legacy_listing"] += 1
+                settle("listings", record_key, "mapped")
 
             # Resolve explicit resolved_listing_id pointers for newly created Intakes
             # after step 2 so already-existing Listings on resume are linked too, while
@@ -2904,35 +2617,32 @@ class IntakeMigrator:
                     )
 
             # 3. Backfill Candidates
-            for legacy_cand, lst_id, c_source in scoped_candidates:
+            evidence = self._load_intake_evidence(target_tenant, creators, unmigrated) if scoped_candidates else {}
+            for legacy_cand, lst_id, c_source, record_key in scoped_candidates:
                 candidate_site = get_val(legacy_cand, "candidate_site")
                 c_id = get_val(candidate_site, "candidate_site_id") or get_val(legacy_cand, "id")
-                status = get_val(legacy_cand, "status") or "CANDIDATE"
+                recorded_states = [
+                    value for value in (get_val(legacy_cand, "status"), get_val(candidate_site, "status"),
+                                        get_val(candidate_site, "site_status")) if value is not None
+                ]
+                status = recorded_states[0] if recorded_states else "CANDIDATE"
 
                 candidate_uuid = self._map_key("candidate", c_id)
                 listing_uuid = self._map_key("listing", lst_id)
-                attempted_candidate_uuids.add(candidate_uuid)
                 i_tenant = target_tenant
 
                 # Real month partition comes from legacy evidence only
-                c_month = listing_to_month.get(listing_uuid)
-                if not c_month:
-                    date_str = (
-                        get_val(legacy_cand, "submittedAt")
-                        or get_val(legacy_cand, "submitted_at")
-                        or get_val(candidate_site, "submittedAt")
-                        or get_val(candidate_site, "submitted_at")
-                    )
-                    c_month = _partition_month(date_str)
+                c_month = record_month(listing_uuid, listing_dates.get(listing_uuid) or (
+                    get_val(legacy_cand, "submittedAt")
+                    or get_val(legacy_cand, "submitted_at")
+                    or get_val(candidate_site, "submittedAt")
+                    or get_val(candidate_site, "submitted_at")
+                ))
 
                 if month:
                     if not c_month or c_month != month:
-                        findings_count += 1
-                        quarantined_count += 1
-                        resource_quarantined["legacy_candidate"] += 1
-                        self._create_finding(
-                            tenant_id=i_tenant,
-                            source_kind="legacy_candidate",
+                        quarantine(
+                            "candidates", record_key, source_kind="legacy_candidate",
                             source_id=c_id,
                             target_ids=[candidate_uuid],
                             finding_type="INVALID_SCOPE",
@@ -2950,12 +2660,8 @@ class IntakeMigrator:
                     tenant_id=i_tenant,
                 )
                 if not prop_row:
-                    findings_count += 1
-                    quarantined_count += 1
-                    resource_quarantined["legacy_candidate"] += 1
-                    self._create_finding(
-                        tenant_id=i_tenant,
-                        source_kind="legacy_candidate",
+                    quarantine(
+                        "candidates", record_key, source_kind="legacy_candidate",
                         source_id=c_id,
                         target_ids=[candidate_uuid],
                         finding_type="STATE_MAPPING_CONFLICT",
@@ -2966,25 +2672,19 @@ class IntakeMigrator:
                     continue
 
                 if c_source is not None and c_source != prop_row[0]["source_id"]:
-                    findings_count += 1
-                    quarantined_count += 1
-                    resource_quarantined["legacy_candidate"] += 1
-                    self._create_finding(
-                        tenant_id=i_tenant, source_kind="legacy_candidate", source_id=c_id,
+                    quarantine(
+                        "candidates", record_key, source_kind="legacy_candidate", source_id=c_id,
                         target_ids=[candidate_uuid], finding_type="STATE_MAPPING_CONFLICT", severity="BLOCKING",
                         expected={"source_id": prop_row[0]["source_id"]}, actual={"source_id": c_source},
                     )
                     continue
                 if source_id and prop_row[0]["source_id"] != source_id:
-                    resource_excluded["legacy_candidate"] += 1
+                    settle("candidates", record_key, "excluded")
                     continue
                 errors = self._native_revision_errors(i_tenant, listing_uuid)
                 if errors:
-                    findings_count += 1
-                    quarantined_count += 1
-                    resource_quarantined["legacy_candidate"] += 1
-                    self._create_finding(
-                        tenant_id=i_tenant, source_kind="legacy_candidate", source_id=c_id,
+                    quarantine(
+                        "candidates", record_key, source_kind="legacy_candidate", source_id=c_id,
                         target_ids=[candidate_uuid], finding_type="STATE_MAPPING_CONFLICT", severity="BLOCKING",
                         expected={"native_current_revision": "readable original native material and fingerprint"},
                         actual={"errors": errors},
@@ -2993,12 +2693,8 @@ class IntakeMigrator:
                 raw_prop_id = prop_row[0]["property_id"]
                 prop_uuid = _strict_uuid(raw_prop_id)
                 if prop_uuid is None:
-                    findings_count += 1
-                    quarantined_count += 1
-                    resource_quarantined["legacy_candidate"] += 1
-                    self._create_finding(
-                        tenant_id=i_tenant,
-                        source_kind="legacy_candidate",
+                    quarantine(
+                        "candidates", record_key, source_kind="legacy_candidate",
                         source_id=c_id,
                         target_ids=[candidate_uuid],
                         finding_type="STATE_MAPPING_CONFLICT",
@@ -3010,146 +2706,40 @@ class IntakeMigrator:
                 listing_source_id = prop_row[0]["source_id"]
                 url_sha = prop_row[0]["canonical_url_sha256"]
 
-                if resume:
-                    prior_binding = prior_candidate_bindings.get(candidate_uuid)
-                    expected_dec_uuid = ensure_uuid(
-                        c_id, tenant_id=i_tenant, namespace="promotion", preserve_uuid=False
-                    )
-                    expected_audit_uuid = ensure_uuid(
-                        c_id, tenant_id=i_tenant, namespace="audit", preserve_uuid=False
-                    )
-                    expected_outbox_uuid = ensure_uuid(
-                        c_id, tenant_id=i_tenant, namespace="outbox", preserve_uuid=False
-                    )
-                    cand_entry = self._mapping_entries.get(("candidate", c_id))
-                    promo_entry = self._mapping_entries.get(("promotion", c_id))
-                    expected_cand_sha = cand_entry.get("created_row_sha256") if cand_entry else None
-                    expected_promo_sha = promo_entry.get("created_row_sha256") if promo_entry else None
-                    expected_intake_override = (
-                        prior_binding.get("intake_id") if prior_binding else None
-                    )
-                    if prior_binding and (
-                        prior_binding.get("listing_id") != listing_uuid
-                        or prior_binding.get("property_id") != prop_uuid
-                    ):
-                        findings_count += 1
-                        quarantined_count += 1
-                        resource_quarantined["legacy_candidate"] += 1
-                        self._create_finding(
-                            tenant_id=i_tenant,
-                            source_kind="legacy_candidate",
-                            source_id=c_id,
-                            target_ids=_valid_target_ids(candidate_uuid, prior_binding.get("promotion_decision_id")),
-                            finding_type="STATE_MAPPING_CONFLICT",
-                            severity="BLOCKING",
-                            expected={
-                                "listing_id": prior_binding.get("listing_id"),
-                                "property_id": prior_binding.get("property_id"),
-                            },
-                            actual={
-                                "listing_id": listing_uuid,
-                                "property_id": prop_uuid,
-                            },
-                        )
-                        continue
-                    exists, binding_finding = self._validate_existing_candidate_binding(
-                        i_tenant,
-                        candidate_uuid,
-                        listing_uuid,
-                        prop_uuid,
-                        listing_source_id,
-                        url_sha,
-                        expected_decision_uuid=(
-                            prior_binding.get("promotion_decision_id") if prior_binding else expected_dec_uuid
-                        ),
-                        expected_intake_uuid_override=expected_intake_override,
-                        expected_audit_uuid=(
-                            prior_binding.get("audit_event_id") if prior_binding else expected_audit_uuid
-                        ),
-                        expected_outbox_uuid=(
-                            prior_binding.get("outbox_event_id") if prior_binding else expected_outbox_uuid
-                        ),
-                        expected_candidate_row_sha256=expected_cand_sha,
-                        expected_promotion_row_sha256=expected_promo_sha,
-                    )
-                    if exists and binding_finding is not None:
-                        findings_count += 1
-                        quarantined_count += 1
-                        resource_quarantined["legacy_candidate"] += 1
-                        self._create_finding(
-                            tenant_id=i_tenant,
-                            source_kind="legacy_candidate",
-                            source_id=c_id,
-                            target_ids=binding_finding["target_ids"],
-                            finding_type=binding_finding["finding_type"],
-                            severity="BLOCKING",
-                            expected=binding_finding["expected"],
-                            actual=binding_finding["actual"],
-                        )
-                        continue
-                    if exists:
-                        skipped_count += 1
-                        self._accept_mapping("candidate", c_id)
-                        self._accept_mapping("listing", lst_id)
-                        for _ns in ("promotion", "outbox", "audit"):
-                            if (_ns, c_id) in self._mapping_entries:
-                                self._accept_mapping(_ns, c_id)
-                        resolved_intake_id, _ = self._resolve_candidate_intake(
-                            i_tenant, listing_uuid, listing_source_id, url_sha
-                        )
-                        if prior_binding:
-                            candidate_bindings[candidate_uuid] = dict(prior_binding)
-                        elif resolved_intake_id is not None:
-                            candidate_bindings[candidate_uuid] = {
-                                "listing_id": listing_uuid,
-                                "property_id": prop_uuid,
-                                "intake_id": resolved_intake_id,
-                                "promotion_decision_id": expected_dec_uuid,
-                                "audit_event_id": expected_audit_uuid,
-                                "outbox_event_id": expected_outbox_uuid,
-                            }
-                        if candidate_uuid not in processed_candidate_uuids:
-                            processed_candidate_uuids.append(candidate_uuid)
-                        resource_mapped_records["legacy_candidate"] += 1
-                        continue
-
-                persisted_candidate_status = ALLOWED_CANDIDATE_STATUS_MAP.get(status)
-                if persisted_candidate_status is None:
-                    findings_count += 1
-                    quarantined_count += 1
-                    resource_quarantined["legacy_candidate"] += 1
-                    self._create_finding(
-                        tenant_id=i_tenant,
-                        source_kind="legacy_candidate",
-                        source_id=c_id,
-                        target_ids=[candidate_uuid],
-                        finding_type="STATE_MAPPING_CONFLICT",
-                        severity="BLOCKING",
+                if not all(_recorded_state(value, ALLOWED_CANDIDATE_STATUS_MAP) for value in recorded_states):
+                    quarantine(
+                        "candidates", record_key, source_kind="legacy_candidate", source_id=c_id,
+                        target_ids=[candidate_uuid], finding_type="STATE_MAPPING_CONFLICT",
                         expected={"candidate_status": list(ALLOWED_CANDIDATE_STATUS_MAP)},
-                        actual={"candidate_status": status},
+                        actual={"candidate_status": recorded_states},
                     )
+                    continue
+                persisted_candidate_status = ALLOWED_CANDIDATE_STATUS_MAP[status]
+
+                if ("candidate", candidate_uuid) in creators["created"] and (
+                        resume or self._mapping_conflict("candidate", c_id)):
+                    finding = self._candidate_binding_finding(
+                        i_tenant, candidate_uuid, evidence, creators, submitted_listing_uuid=listing_uuid)
+                    if finding is not None:
+                        self._mapping_reported.update(
+                            (namespace, c_id) for namespace in ("candidate", "promotion", "audit", "outbox"))
+                        quarantine("candidates", record_key, source_kind="legacy_candidate", source_id=c_id, **finding)
+                        continue
+                    skipped_count += 1
+                    self._accept_mapping("candidate", c_id)
+                    self._accept_mapping("listing", lst_id)
+                    binding = creators["bindings"].get(candidate_uuid)
+                    if binding:
+                        candidate_bindings[candidate_uuid] = dict(binding)
+                    settle("candidates", record_key, "mapped")
                     continue
 
                 intake_uuid, intake_finding = self._resolve_candidate_intake(
-                    i_tenant, listing_uuid, listing_source_id, url_sha
-                )
-                if intake_uuid is None:
-                    assert intake_finding is not None
-                    findings_count += 1
-                    quarantined_count += 1
-                    resource_quarantined["legacy_candidate"] += 1
-                    target_ids = _valid_target_ids(
-                        candidate_uuid, *(intake_finding.get("target_ids") or [])
-                    )
-                    self._create_finding(
-                        tenant_id=i_tenant,
-                        source_kind="legacy_candidate",
-                        source_id=c_id,
-                        target_ids=target_ids,
-                        finding_type=intake_finding["finding_type"],
-                        severity="BLOCKING",
-                        expected=intake_finding["expected"],
-                        actual=intake_finding["actual"],
+                    evidence, listing_uuid, listing_source_id, url_sha)
+                if intake_finding is not None:
+                    quarantine(
+                        "candidates", record_key, source_kind="legacy_candidate", source_id=c_id,
+                        **{**intake_finding, "target_ids": _valid_target_ids(candidate_uuid, *intake_finding["target_ids"])},
                     )
                     continue
 
@@ -3165,12 +2755,8 @@ class IntakeMigrator:
                         for r in dup_results
                         if (uid := _strict_uuid(r["candidate_site_id"])) is not None
                     )
-                    findings_count += 1
-                    quarantined_count += 1
-                    resource_quarantined["legacy_candidate"] += 1
-                    self._create_finding(
-                        tenant_id=i_tenant,
-                        source_kind="legacy_candidate",
+                    quarantine(
+                        "candidates", record_key, source_kind="legacy_candidate",
                         source_id=c_id,
                         target_ids=_valid_target_ids(candidate_uuid, *dup_existing_ids),
                         finding_type="DUPLICATE_CANDIDATE",
@@ -3265,7 +2851,7 @@ class IntakeMigrator:
                 )
 
                 audit_evt_id = self._map_key("audit", c_id)
-                audit_sha = hashlib.sha256(f"{audit_evt_id}:{candidate_uuid}".encode()).hexdigest()
+                audit_sha = _candidate_audit_sha256(audit_evt_id, candidate_uuid)
                 seq_row = self._execute("SELECT COALESCE(MAX(sequence_no), 0) as max_seq FROM audit.audit_events WHERE tenant_id = %s", (i_tenant,), tenant_id=i_tenant)
                 audit_seq = (seq_row[0]["max_seq"] if seq_row else 0) + 1
 
@@ -3305,14 +2891,33 @@ class IntakeMigrator:
                     "promotion_decision_id": decision_uuid,
                     "audit_event_id": audit_evt_id,
                     "outbox_event_id": outbox_evt_id,
+                    **{
+                        f"{namespace}_evidence_sha256": _evidence_sha256(namespace, self._execute(
+                            f"SELECT * FROM {table} WHERE {column} = %s AND tenant_id = %s",
+                            (target_id, i_tenant), tenant_id=i_tenant)[0])
+                        for namespace, target_id in (("audit", audit_evt_id), ("outbox", outbox_evt_id))
+                        for _source, table, column in (MAPPING_TARGETS[namespace],)
+                    },
                 }
-                processed_candidate_uuids.append(candidate_uuid)
-                resource_mapped_records["legacy_candidate"] += 1
+                settle("candidates", record_key, "mapped")
 
             t_key = target_tenant
             selectors = {"tenant_id": t_key, "source_id": source_id, "month": month}
             p_key = canonical_sha256({"migration_id": self.migration_ref, **selectors})
+            reported = len(self._mapping_reported)
             mapping_manifest = self._mapping_manifest()
+            tally["findings"] += len(self._mapping_reported) - reported
+            proof_finding_id = ensure_uuid(f"PROOF-{self.migration_ref}-{p_key}")
+            # A partition is complete only across all of its batches. Each later
+            # batch replaces the dispositions of the records it judged again.
+            previous = self._execute(
+                "SELECT expected FROM workflow.reconciliation_findings WHERE finding_id=%s "
+                "AND tenant_id=%s AND migration_id=%s AND severity='INFO' AND source_id=%s",
+                (proof_finding_id, t_key, self.migration_ref, f"PROOF-{p_key}"), tenant_id=t_key,
+            )
+            earlier = (_decode_json_object(previous[0]["expected"]) or {}) if previous else {}
+            ledger = {kind: _merge_dispositions(_proof_dispositions(earlier, kind), entries)
+                      for kind, entries in dispositions.items()}
             proof_expected = {
                 "tenant_id": t_key,
                 "source_id": source_id or "ALL",
@@ -3322,130 +2927,20 @@ class IntakeMigrator:
                 "selectors": selectors,
                 "mapping_manifest": mapping_manifest,
                 "proof_scope": "counts_and_ids_only_not_field_or_evidence_parity",
-                "intakes_received": len(normalized_inputs),
-                "intakes_quarantined": intake_quarantined,
-                "intakes_excluded": intake_excluded,
-                "listings_received": len(legacy_listings),
-                "listings_excluded": resource_excluded["legacy_listing"],
-                "listings_quarantined": resource_quarantined["legacy_listing"],
-                "listings_mapped_records": resource_mapped_records["legacy_listing"],
-                "candidates_received": len(legacy_candidates),
-                "candidates_excluded": resource_excluded["legacy_candidate"],
-                "candidates_quarantined": resource_quarantined["legacy_candidate"],
-                "candidates_mapped_records": resource_mapped_records["legacy_candidate"],
-                "intakes": len(processed_intake_uuids),
-                "listings": len(processed_listing_uuids),
-                "candidates": len(processed_candidate_uuids),
-                "intakes_sha256": calculate_checksum(processed_intake_uuids),
-                "listings_sha256": calculate_checksum(processed_listing_uuids),
-                "candidates_sha256": calculate_checksum(processed_candidate_uuids),
-                # Store the exact migrated ID sets and original candidate bindings so
-                # verify_shadow_comparison compares against original attribution evidence.
-                "intake_ids": processed_intake_uuids,
-                "listing_ids": processed_listing_uuids,
-                "candidate_ids": processed_candidate_uuids,
-                "candidate_bindings": candidate_bindings,
+                # Counts, checksums and the exact migrated ID sets all derive from
+                # the ledger; the original bindings say what each Candidate meant.
+                "dispositions": ledger,
+                **{name: value for kind, entries in ledger.items()
+                   for name, value in _disposition_counts(kind, entries).items()},
+                "candidate_bindings": {**(earlier.get("candidate_bindings") or {}), **candidate_bindings},
             }
             if not dry_run:
-                proof_finding_id = ensure_uuid(f"PROOF-{self.migration_ref}-{p_key}")
-                check_pf = self._execute(
-                    "SELECT finding_id, expected FROM workflow.reconciliation_findings WHERE finding_id=%s "
-                    "AND tenant_id=%s AND migration_id=%s AND severity='INFO' AND source_id=%s",
-                    (proof_finding_id, t_key, self.migration_ref, f"PROOF-{p_key}"),
-                    tenant_id=t_key,
-                )
-                if check_pf:
-                    if resume:
-                        prev_expected = _decode_json_object(check_pf[0].get("expected")) or {}
-                        if (
-                            len(normalized_inputs) == 0
-                            and len(legacy_listings) == 0
-                            and len(legacy_candidates) == 0
-                        ):
-                            proof_expected = prev_expected
-                        else:
-                            merged = dict(proof_expected)
-                            if len(normalized_inputs) == 0:
-                                for _k in (
-                                    "intakes_received",
-                                    "intakes_quarantined",
-                                    "intakes_excluded",
-                                    "intakes",
-                                    "intake_ids",
-                                    "intakes_sha256",
-                                ):
-                                    if _k in prev_expected:
-                                        merged[_k] = prev_expected[_k]
-                            elif "intake_ids" in prev_expected:
-                                prev_iids = list(prev_expected.get("intake_ids") or [])
-                                retained_iids = [
-                                    iid for iid in prev_iids if iid not in attempted_intake_uuids
-                                ]
-                                merged_iids = list(dict.fromkeys([*retained_iids, *processed_intake_uuids]))
-                                merged["intake_ids"] = merged_iids
-                                merged["intakes"] = len(merged_iids)
-                                merged["intakes_sha256"] = calculate_checksum(merged_iids)
-
-                            if len(legacy_listings) == 0:
-                                for _k in (
-                                    "listings_received",
-                                    "listings_excluded",
-                                    "listings_quarantined",
-                                    "listings_mapped_records",
-                                    "listings",
-                                    "listing_ids",
-                                    "listings_sha256",
-                                ):
-                                    if _k in prev_expected:
-                                        merged[_k] = prev_expected[_k]
-                            else:
-                                prev_lids = list(prev_expected.get("listing_ids") or [])
-                                retained_lids = [
-                                    lid for lid in prev_lids if lid not in attempted_listing_uuids
-                                ]
-                                merged_lids = list(dict.fromkeys([*retained_lids, *processed_listing_uuids]))
-                                merged["listing_ids"] = merged_lids
-                                merged["listings"] = len(merged_lids)
-                                merged["listings_sha256"] = calculate_checksum(merged_lids)
-
-                            merged_bindings = {
-                                **(prev_expected.get("candidate_bindings") or {}),
-                                **candidate_bindings,
-                            }
-                            merged["candidate_bindings"] = merged_bindings
-                            if len(legacy_candidates) == 0:
-                                for _k in (
-                                    "candidates_received",
-                                    "candidates_excluded",
-                                    "candidates_quarantined",
-                                    "candidates_mapped_records",
-                                    "candidates",
-                                    "candidate_ids",
-                                    "candidates_sha256",
-                                ):
-                                    if _k in prev_expected:
-                                        merged[_k] = prev_expected[_k]
-                            else:
-                                prev_cids = list(prev_expected.get("candidate_ids") or [])
-                                retained_cids = [
-                                    cid for cid in prev_cids if cid not in attempted_candidate_uuids
-                                ]
-                                merged_cids = list(dict.fromkeys([*retained_cids, *processed_candidate_uuids]))
-                                merged["candidate_ids"] = merged_cids
-                                merged["candidates"] = len(merged_cids)
-                                merged["candidates_sha256"] = calculate_checksum(merged_cids)
-                            proof_expected = merged
-                    if not (
-                        resume
-                        and len(normalized_inputs) == 0
-                        and len(legacy_listings) == 0
-                        and len(legacy_candidates) == 0
-                    ):
-                        self._execute(
-                            "UPDATE workflow.reconciliation_findings SET expected = %s, actual = %s WHERE finding_id = %s AND tenant_id = %s AND migration_id=%s",
-                            (json.dumps(proof_expected), json.dumps(proof_expected), check_pf[0]["finding_id"], t_key, self.migration_ref),
-                            tenant_id=t_key,
-                        )
+                if previous:
+                    self._execute(
+                        "UPDATE workflow.reconciliation_findings SET expected = %s, actual = %s WHERE finding_id = %s AND tenant_id = %s AND migration_id=%s",
+                        (json.dumps(proof_expected), json.dumps(proof_expected), proof_finding_id, t_key, self.migration_ref),
+                        tenant_id=t_key,
+                    )
                 else:
                     self._create_finding(
                         tenant_id=t_key,
@@ -3485,6 +2980,7 @@ class IntakeMigrator:
             logger.exception("Backfill aborted due to error: %s", exc)
             raise
 
+        totals = {kind: _disposition_counts(kind, entries) for kind, entries in dispositions.items()}
         return {
             "migration_id": self.migration_ref,
             "mapping_manifest": {"transformation_version": MAPPING_VERSION,
@@ -3493,29 +2989,15 @@ class IntakeMigrator:
             "dry_run": dry_run,
             "status": "success" if not dry_run else "dry_run",
             "counts": {
-                "intakes_received": len(normalized_inputs),
-                "intakes_quarantined": intake_quarantined,
-                "intakes_excluded": intake_excluded,
-                "listings_received": len(legacy_listings),
-                "listings_excluded": resource_excluded["legacy_listing"],
-                "listings_quarantined": resource_quarantined["legacy_listing"],
-                "listings_mapped_records": resource_mapped_records["legacy_listing"],
-                "candidates_received": len(legacy_candidates),
-                "candidates_excluded": resource_excluded["legacy_candidate"],
-                "candidates_quarantined": resource_quarantined["legacy_candidate"],
-                "candidates_mapped_records": resource_mapped_records["legacy_candidate"],
+                **{f"{kind}_{name}": totals[kind][f"{kind}_{name}"] for kind in totals
+                   for name in ("received", "mapped_records", "quarantined", "excluded")},
                 "intakes_processed": reconciled_count,
-                "listings_processed": len(processed_listing_uuids),
-                "candidates_processed": len(processed_candidate_uuids),
+                "listings_processed": totals["listings"]["listings"],
+                "candidates_processed": totals["candidates"]["candidates"],
                 "skipped_due_to_resume": skipped_count,
-                "quarantined": quarantined_count,
-                "findings": findings_count,
+                **tally,
             },
-            "checksums": {
-                "intakes_sha256": calculate_checksum(processed_intake_uuids),
-                "listings_sha256": calculate_checksum(processed_listing_uuids),
-                "candidates_sha256": calculate_checksum(processed_candidate_uuids),
-            },
+            "checksums": {f"{kind}_sha256": totals[kind][f"{kind}_sha256"] for kind in totals},
         }
 
     def _create_finding(
@@ -3898,225 +3380,36 @@ class IntakeMigrator:
                 )
                 blocking_findings += 1
 
-        manifest_by_target: dict[tuple[str, str], dict[str, Any]] = {}
-        manifest_by_ns_key: dict[tuple[str, str], dict[str, Any]] = {}
-        original_candidate_bindings: dict[str, dict[str, str]] = {}
-        binding_conflict_ids: set[str] = set()
-        for exp_dict in partition_proofs.values():
-            manifest = exp_dict.get("mapping_manifest")
-            if isinstance(manifest, dict):
-                for entry in manifest.get("entries") or []:
-                    if not isinstance(entry, dict):
-                        continue
-                    ns = entry.get("namespace")
-                    tid = entry.get("target_id")
-                    skey = entry.get("source_key")
-                    if ns and tid:
-                        manifest_by_target[(ns, str(tid))] = entry
-                    if ns and skey:
-                        manifest_by_ns_key[(ns, skey)] = entry
-            for cid, binding in (exp_dict.get("candidate_bindings") or {}).items():
-                if not isinstance(binding, dict):
-                    continue
-                if cid in original_candidate_bindings and original_candidate_bindings[cid] != binding:
-                    binding_conflict_ids.add(cid)
-                    self._create_finding(
-                        tenant_id=t_tenant,
-                        source_kind="legacy_candidate",
-                        source_id=cid,
-                        target_ids=_valid_target_ids(cid),
-                        finding_type="STATE_MAPPING_CONFLICT",
-                        severity="BLOCKING",
-                        expected=original_candidate_bindings[cid],
-                        actual=binding,
-                    )
-                    blocking_findings += 1
-                else:
-                    original_candidate_bindings[cid] = dict(binding)
-
-        if partition_proofs and any("candidate_ids" in exp_dict for exp_dict in partition_proofs.values()):
-            candidate_scope = {
-                str(x)
-                for exp_dict in partition_proofs.values()
-                for x in (exp_dict.get("candidate_ids") or [])
-            }
-            candidate_scope.update(str(cid) for cid in original_candidate_bindings)
-            candidate_scope.update(
-                tid for (ns, tid) in manifest_by_target if ns == "candidate"
-            )
-            candidates_to_audit = sorted(candidate_scope & {str(x) for x in actual_candidate_ids})
-        else:
-            candidates_to_audit = sorted(str(x) for x in actual_candidate_ids)
-
-        for cand_id in candidates_to_audit:
-            if cand_id in binding_conflict_ids:
+        for pkey, exp_dict in partition_proofs.items():
+            if "dispositions" not in exp_dict:
                 continue
-            orig_binding = original_candidate_bindings.get(cand_id)
-            cand_manifest = manifest_by_target.get(("candidate", cand_id))
-            source_key = cand_manifest.get("source_key") if cand_manifest else None
-            promo_manifest = manifest_by_ns_key.get(("promotion", source_key)) if source_key else None
-            audit_manifest = manifest_by_ns_key.get(("audit", source_key)) if source_key else None
-            outbox_manifest = manifest_by_ns_key.get(("outbox", source_key)) if source_key else None
+            for kind, entries in exp_dict["dispositions"].items():
+                summed = _disposition_counts(kind, entries)
+                stored = {name: exp_dict.get(name) for name in summed}
+                if stored != summed:
+                    self._create_finding(
+                        tenant_id=t_tenant, source_kind="snapshot", source_id=f"dispositions-{kind}-{pkey}",
+                        target_ids=[], finding_type="COUNT_MISMATCH", severity="BLOCKING",
+                        expected=summed, actual=stored,
+                    )
 
-            if orig_binding is not None:
-                expected_listing_uuid = _strict_uuid(orig_binding.get("listing_id"))
-                expected_property_uuid = _strict_uuid(orig_binding.get("property_id"))
-                expected_intake_override = _strict_uuid(orig_binding.get("intake_id"))
-                expected_decision_uuid = _strict_uuid(orig_binding.get("promotion_decision_id"))
-                expected_audit_uuid = _strict_uuid(orig_binding.get("audit_event_id"))
-                expected_outbox_uuid = _strict_uuid(orig_binding.get("outbox_event_id"))
-                manifest_mismatch = (
-                    (promo_manifest is not None and str(promo_manifest.get("target_id")) != expected_decision_uuid)
-                    or (audit_manifest is not None and str(audit_manifest.get("target_id")) != expected_audit_uuid)
-                    or (outbox_manifest is not None and str(outbox_manifest.get("target_id")) != expected_outbox_uuid)
+        creators = self._creator_records(t_tenant)
+        evidence = self._load_intake_evidence(t_tenant, creators)
+        if any("candidate_ids" in exp_dict for exp_dict in partition_proofs.values()):
+            candidates_to_audit = {
+                str(candidate_id) for exp_dict in partition_proofs.values() for candidate_id in (
+                    *(exp_dict.get("candidate_ids") or []), *(exp_dict.get("candidate_bindings") or {}),
+                    *(entry["target_id"] for entry in exp_dict["mapping_manifest"]["entries"]
+                      if entry["namespace"] == "candidate"),
                 )
-                if (
-                    expected_listing_uuid is None
-                    or expected_property_uuid is None
-                    or expected_intake_override is None
-                    or expected_decision_uuid is None
-                    or manifest_mismatch
-                ):
-                    self._create_finding(
-                        tenant_id=t_tenant,
-                        source_kind="legacy_candidate",
-                        source_id=cand_id,
-                        target_ids=_valid_target_ids(cand_id, expected_decision_uuid),
-                        finding_type="STATE_MAPPING_CONFLICT",
-                        severity="BLOCKING",
-                        expected={"consistent_original_candidate_binding": True},
-                        actual={
-                            "candidate_site_id": cand_id,
-                            "original_binding": orig_binding,
-                            "manifest_mismatch": manifest_mismatch,
-                        },
-                    )
-                    blocking_findings += 1
-                    continue
-                listing_rows_for_cand = self._execute(
-                    "SELECT property_id, source_id, canonical_url_sha256 "
-                    "FROM expansion.listings WHERE listing_id = %s AND tenant_id = %s",
-                    (expected_listing_uuid, t_tenant),
-                    tenant_id=t_tenant,
-                )
-                if (
-                    not listing_rows_for_cand
-                    or _strict_uuid(listing_rows_for_cand[0].get("property_id")) != expected_property_uuid
-                    or not listing_rows_for_cand[0].get("source_id")
-                ):
-                    self._create_finding(
-                        tenant_id=t_tenant,
-                        source_kind="legacy_candidate",
-                        source_id=cand_id,
-                        target_ids=_valid_target_ids(cand_id, expected_listing_uuid, expected_property_uuid),
-                        finding_type="STATE_MAPPING_CONFLICT",
-                        severity="BLOCKING",
-                        expected={
-                            "listing_id": expected_listing_uuid,
-                            "property_id": expected_property_uuid,
-                        },
-                        actual={
-                            "candidate_site_id": cand_id,
-                            "listing_exists": bool(listing_rows_for_cand),
-                            "listing_property_id": (
-                                _strict_uuid(listing_rows_for_cand[0].get("property_id"))
-                                if listing_rows_for_cand
-                                else None
-                            ),
-                            "listing_source_id": (
-                                listing_rows_for_cand[0].get("source_id") if listing_rows_for_cand else None
-                            ),
-                        },
-                    )
-                    blocking_findings += 1
-                    continue
-                listing_source_id = listing_rows_for_cand[0]["source_id"]
-                url_sha = listing_rows_for_cand[0]["canonical_url_sha256"]
-            else:
-                if cand_manifest is None or promo_manifest is None:
-                    self._create_finding(
-                        tenant_id=t_tenant,
-                        source_kind="legacy_candidate",
-                        source_id=cand_id,
-                        target_ids=_valid_target_ids(cand_id),
-                        finding_type="STATE_MAPPING_CONFLICT",
-                        severity="BLOCKING",
-                        expected={"original_candidate_manifest_proof": True},
-                        actual={
-                            "candidate_site_id": cand_id,
-                            "candidate_manifest_present": cand_manifest is not None,
-                            "promotion_manifest_present": promo_manifest is not None,
-                        },
-                    )
-                    blocking_findings += 1
-                    continue
-                cand_rows = self._execute(
-                    "SELECT c.source_listing_id, l.property_id, l.source_id, l.canonical_url_sha256 "
-                    "FROM expansion.candidate_sites c "
-                    "LEFT JOIN expansion.listings l "
-                    "ON l.listing_id = c.source_listing_id AND l.tenant_id = c.tenant_id "
-                    "WHERE c.candidate_site_id = %s AND c.tenant_id = %s",
-                    (cand_id, t_tenant),
-                    tenant_id=t_tenant,
-                )
-                expected_listing_uuid = _strict_uuid(cand_rows[0]["source_listing_id"]) if cand_rows else None
-                expected_property_uuid = _strict_uuid(cand_rows[0]["property_id"]) if cand_rows else None
-                if (
-                    not cand_rows
-                    or expected_listing_uuid is None
-                    or expected_property_uuid is None
-                    or cand_rows[0]["source_id"] is None
-                ):
-                    self._create_finding(
-                        tenant_id=t_tenant,
-                        source_kind="legacy_candidate",
-                        source_id=cand_id,
-                        target_ids=_valid_target_ids(cand_id),
-                        finding_type="STATE_MAPPING_CONFLICT",
-                        severity="BLOCKING",
-                        expected={"listing_exists": True, "listing_property_and_source_present": True},
-                        actual={
-                            "candidate_site_id": cand_id,
-                            "source_listing_id": expected_listing_uuid,
-                            "property_id": expected_property_uuid,
-                            "source_id": cand_rows[0]["source_id"] if cand_rows else None,
-                        },
-                    )
-                    blocking_findings += 1
-                    continue
-                expected_intake_override = None
-                expected_decision_uuid = _strict_uuid(promo_manifest.get("target_id"))
-                expected_audit_uuid = _strict_uuid(audit_manifest.get("target_id")) if audit_manifest else None
-                expected_outbox_uuid = _strict_uuid(outbox_manifest.get("target_id")) if outbox_manifest else None
-                listing_source_id = cand_rows[0]["source_id"]
-                url_sha = cand_rows[0]["canonical_url_sha256"]
-
-            _, binding_finding = self._validate_existing_candidate_binding(
-                t_tenant,
-                cand_id,
-                expected_listing_uuid,
-                expected_property_uuid,
-                listing_source_id,
-                url_sha,
-                expected_decision_uuid=expected_decision_uuid,
-                expected_intake_uuid_override=expected_intake_override,
-                expected_audit_uuid=expected_audit_uuid,
-                expected_outbox_uuid=expected_outbox_uuid,
-                expected_candidate_row_sha256=cand_manifest.get("created_row_sha256") if cand_manifest else None,
-                expected_promotion_row_sha256=promo_manifest.get("created_row_sha256") if promo_manifest else None,
-            )
-            if binding_finding is not None:
+            }
+        else:
+            candidates_to_audit = {str(candidate_id) for candidate_id in actual_candidate_ids}
+        for cand_id in sorted(candidates_to_audit):
+            finding = self._candidate_binding_finding(t_tenant, cand_id, evidence, creators)
+            if finding is not None:
                 self._create_finding(
-                    tenant_id=t_tenant,
-                    source_kind="legacy_candidate",
-                    source_id=cand_id,
-                    target_ids=binding_finding["target_ids"],
-                    finding_type=binding_finding["finding_type"],
-                    severity="BLOCKING",
-                    expected=binding_finding["expected"],
-                    actual=binding_finding["actual"],
-                )
-                blocking_findings += 1
+                    tenant_id=t_tenant, source_kind="legacy_candidate", source_id=cand_id, severity="BLOCKING", **finding)
 
         pd_dup = self._execute(
             """
