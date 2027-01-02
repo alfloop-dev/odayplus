@@ -467,6 +467,9 @@ def _raise_deidentified_control_error(
     info = _deidentified_error_info(stage, exc, exit_code=exit_code)
     err = error_type(json.dumps(info, sort_keys=True))
     err._control_error_info = info
+    err._control_cleanup_errors = list(getattr(exc, "_control_cleanup_errors", []))
+    for error in err._control_cleanup_errors:
+        err.add_note(json.dumps(error, sort_keys=True))
     err.__cause__ = None
     err.__context__ = None
     err.__suppress_context__ = True
@@ -501,16 +504,23 @@ def _cleanup_deidentified(stage, fn, *args, **kwargs):
         if primary is None:
             raise  # A background control assertion remains the primary assertion.
         failure = _deidentified_error_info(stage, exc)
+        forwarded = list(getattr(exc, "_control_cleanup_errors", []))
     except BaseException as exc:
         failure = _deidentified_error_info(stage, exc)
+        forwarded = list(getattr(exc, "_control_cleanup_errors", []))
     if failure is not None:
+        failures = [failure, *forwarded]
         if primary is not None:
             errors = getattr(primary, "_control_cleanup_errors", [])
-            primary._control_cleanup_errors = [*errors, failure]
-            primary.add_note(json.dumps(failure, sort_keys=True))
+            primary._control_cleanup_errors = [*errors, *failures]
+            for error in failures:
+                primary.add_note(json.dumps(error, sort_keys=True))
         else:
             err = RuntimeError(json.dumps(failure, sort_keys=True))
             err._control_error_info = failure
+            err._control_cleanup_errors = forwarded
+            for error in forwarded:
+                err.add_note(json.dumps(error, sort_keys=True))
             raise err
 
 
@@ -544,9 +554,14 @@ class _ControlDatabase:
                 for error in cleanup_errors:
                     err.add_note(json.dumps(error, sort_keys=True))
                 raise err from None
+            _call_deidentified("commit", connection.commit)
         finally:
             try:
-                _cleanup_deidentified("context_exit", connection.__exit__, *sys.exc_info())
+                # psycopg.__exit__ logs and swallows rollback failures with raw
+                # driver diagnostics. Own both boundaries instead, including
+                # rollback after a failed commit or context-enter check.
+                if sys.exception() is not None:
+                    _cleanup_deidentified("rollback_cleanup", connection.rollback)
             finally:
                 _cleanup_deidentified("close", connection.close)
 
@@ -622,22 +637,40 @@ def _controller_advisory_locks(driver_execute, controller, lock_keys, *, timeout
     deadline = time.monotonic() + timeout
 
     def _unlock_one(key):
-        _driver_exec(driver_execute, controller, "SELECT pg_advisory_unlock(%s)", (key,))
+        _driver_exec(driver_execute, controller, "SELECT pg_advisory_unlock(%s)", (key,), fetch=True)
+        row = _driver_exec(
+            driver_execute, controller,
+            "SELECT count(*) FROM pg_locks WHERE pid=pg_backend_pid() "
+            "AND locktype='advisory' AND classid=%s AND objid=%s AND objsubid=1",
+            _advisory_lock_key_parts(key), fetch=True,
+        )
+        assert row == (0,), "Controller advisory lock was not released"
 
     def release(key):
         with acquired_lock:
             if key not in acquired:
                 return
+            # Keep the key until a separate server read confirms release,
+            # including failure before sending unlock or before fetching it.
+            _call_deidentified("advisory_lock_release", _unlock_one, key)
             acquired.remove(key)
-        _call_deidentified("advisory_lock_release", _unlock_one, key)
 
     def _release_all(keys):
         errors = []
         for held in reversed(keys):
             try:
-                _unlock_one(held)
+                release(held)
             except BaseException as exc:
                 errors.append(_deidentified_error_info("advisory_lock_cleanup", exc))
+        if acquired:
+            # Close this dedicated controller if its server outcome is still
+            # uncertain; its session locks cannot outlive the control region.
+            try:
+                controller.close()
+                assert controller.closed, "Controller connection did not close"
+                acquired.clear()
+            except BaseException as exc:
+                errors.append(_deidentified_error_info("close", exc))
         return errors
 
     try:
@@ -648,6 +681,10 @@ def _controller_advisory_locks(driver_execute, controller, lock_keys, *, timeout
                         f"Advisory lock acquisition timed out at lock {index}/{len(lock_keys)} "
                         f"after {timeout}s (released {len(acquired)} prior lock(s))"
                     )
+                # The server can acquire a lock without the client receiving
+                # its row. Register that uncertainty before execute/fetch.
+                with acquired_lock:
+                    acquired.append(key)
                 row = _call_deidentified(
                     "advisory_lock_acquire",
                     _driver_exec,
@@ -658,8 +695,6 @@ def _controller_advisory_locks(driver_execute, controller, lock_keys, *, timeout
                     fetch=True,
                 )
                 if row == (True,):
-                    with acquired_lock:
-                        acquired.append(key)
                     if time.monotonic() >= deadline:
                         raise TimeoutError(
                             f"Advisory lock acquisition timed out after late lock "
@@ -667,6 +702,9 @@ def _controller_advisory_locks(driver_execute, controller, lock_keys, *, timeout
                             f"(released {len(acquired)} lock(s))"
                         )
                     break
+                assert row == (False,), "Unknown controller try-lock result"
+                with acquired_lock:
+                    acquired.remove(key)
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError(
@@ -677,7 +715,6 @@ def _controller_advisory_locks(driver_execute, controller, lock_keys, *, timeout
     except BaseException:
         with acquired_lock:
             to_release = list(acquired)
-            acquired.clear()
         cleanup_errors = _release_all(to_release)
         for error in cleanup_errors:
             primary = sys.exception()
@@ -690,7 +727,6 @@ def _controller_advisory_locks(driver_execute, controller, lock_keys, *, timeout
     finally:
         with acquired_lock:
             to_release = list(acquired)
-            acquired.clear()
         cleanup_errors = _release_all(to_release)
         if cleanup_errors:
             primary = sys.exception()
@@ -701,6 +737,9 @@ def _controller_advisory_locks(driver_execute, controller, lock_keys, *, timeout
             else:
                 err = RuntimeError(json.dumps(cleanup_errors[0], sort_keys=True))
                 err._control_error_info = cleanup_errors[0]
+                err._control_cleanup_errors = cleanup_errors[1:]
+                for error in cleanup_errors[1:]:
+                    err.add_note(json.dumps(error, sort_keys=True))
                 raise err
 
 
@@ -1932,7 +1971,7 @@ def test_pg16_controller_advisory_locks_bounded_failure_releases_prior_locks(int
 
 
 @pytest.mark.requires_live_env
-@pytest.mark.parametrize("race_mode", ["sleep_past_deadline", "late_sql_return"])
+@pytest.mark.parametrize("race_mode", ["sleep_past_deadline", "late_sql_return", "controller_fetch", "unlock_before"])
 def test_pg16_controller_advisory_locks_deadline_races_refuse_body_and_release_all(
     intake_blank_db, monkeypatch, race_mode
 ):
@@ -1979,6 +2018,34 @@ def test_pg16_controller_advisory_locks_deadline_races_refuse_body_and_release_a
 
             monkeypatch.setattr(time, "sleep", slow_sleep)
             exec_fn = real_driver_execute
+        elif race_mode in ("controller_fetch", "unlock_before"):
+            fired, fetch_pending = [], [False]
+            original_fetch = psycopg.Cursor.fetchone
+
+            class ControllerFault(RuntimeError):
+                sqlstate = "08006"
+
+            def fetch(cursor, *args, **kwargs):
+                if cursor.connection is controller and fetch_pending[0]:
+                    fetch_pending[0] = False
+                    fired.append("controller_fetch")
+                    assert held_by_pid(ctrl_pid) == 2  # server acted, client has no result
+                    raise ControllerFault("fictional controller diagnostic")
+                return original_fetch(cursor, *args, **kwargs)
+
+            def fault_execute(cursor, statement, params=None, *args, **kwargs):
+                if (race_mode == "unlock_before" and statement == "SELECT pg_advisory_unlock(%s)"
+                        and params == (key2,) and not fired):
+                    fired.append("unlock_before")
+                    raise ControllerFault("fictional controller diagnostic")
+                result = real_driver_execute(cursor, statement, params, *args, **kwargs)
+                if (race_mode == "controller_fetch" and "pg_try_advisory_lock" in statement
+                        and params == (key2,) and not fired):
+                    fetch_pending[0] = True
+                return result
+
+            monkeypatch.setattr(psycopg.Cursor, "fetchone", fetch)
+            exec_fn = fault_execute
         else:
             delayed = [False]
             saw_both_held = [False]
@@ -1999,16 +2066,25 @@ def test_pg16_controller_advisory_locks_deadline_races_refuse_body_and_release_a
             exec_fn = late_return_exec
 
         try:
-            with pytest.raises(TimeoutError):
+            with pytest.raises(RuntimeError if race_mode in ("controller_fetch", "unlock_before") else TimeoutError) as caught:
                 with _controller_advisory_locks(
                     exec_fn, controller, (key1, key2), timeout=timeout
-                ):
+                ) as release:
                     body_entered = True
+                    if race_mode == "unlock_before":
+                        release(key2)
         finally:
             if race_mode == "sleep_past_deadline" and not released[0]:
                 _driver_exec(real_driver_execute, other, "SELECT pg_advisory_unlock(%s)", (key2,))
 
-        assert body_entered is False
+        assert body_entered is (race_mode == "unlock_before")
+        assert controller.closed is False  # cleanup proof precedes outer connection close
+        if race_mode in ("controller_fetch", "unlock_before"):
+            assert fired == [race_mode]
+            assert json.loads(str(caught.value)) == {
+                "stage": "advisory_lock_acquire" if race_mode == "controller_fetch" else "advisory_lock_release",
+                "class": "ControllerFault", "sqlstate": "08006",
+            }
         if race_mode == "late_sql_return":
             assert saw_both_held[0] is True
         assert held_by_pid(ctrl_pid) == 0
@@ -2162,7 +2238,8 @@ def test_outer():
         def fetchone(self):
             return (True,)
 
-    dummy_conn = SimpleNamespace(cursor=lambda: DummyCursor())
+    dummy_conn = SimpleNamespace(cursor=lambda: DummyCursor(), closed=False)
+    dummy_conn.close = lambda: setattr(dummy_conn, "closed", True)
 
     def fail_acquire(cursor, statement, params=None):
         raise FakeSqlError(marker)
@@ -2191,8 +2268,9 @@ def test_outer():
     assert json.loads(str(cln_exc.value)) == {
         "class": "FakeSqlError",
         "sqlstate": "57P01",
-        "stage": "advisory_lock_cleanup",
+        "stage": "advisory_lock_release",
     }
+    assert dummy_conn.closed
 
     # 4. _raise_deidentified_control_error on rollback stage preserves class/sqlstate/stage without marker.
     class FakeRollbackError(RuntimeError):
@@ -2210,7 +2288,11 @@ def test_outer():
 
 
 @pytest.mark.requires_live_env
-@pytest.mark.parametrize("fault", ["connect", "execute", "fetch", "rollback", "rollback_cleanup", "exit", "exit_before", "execute_and_exit"])
+@pytest.mark.parametrize("fault", [
+    "setup_connect", "connect", "execute", "fetch", "rollback", "rollback_cleanup",
+    "commit", "close", "execute_and_rollback", "background_rollback_and_cleanup",
+    "controller_fetch", "unlock_before",
+])
 def test_pg16_actual_wait_control_driver_failures_are_deidentified(tmp_path, intake_blank_db, fault):
     """Inject at the real public control entry, not just the projection helpers."""
     marker = "FICTIONAL_DIRECT_DRIVER_72C19A"
@@ -2219,7 +2301,7 @@ def test_pg16_actual_wait_control_driver_failures_are_deidentified(tmp_path, int
     source.write_text('''
 import json, threading
 from pathlib import Path
-import psycopg
+import psycopg, pytest
 from tests.conftest import intake_blank_db, intake_pg_server
 from tests.tooling import test_native_intake_parser_timing as timing
 
@@ -2230,13 +2312,24 @@ class ExitFault(RuntimeError):
 def diagnostic():
     return "".join(("FICTIONAL_DIRECT_", "DRIVER_72C19A"))
 
+@pytest.fixture(scope="session", autouse=True)
+def setup_fault():
+    with pytest.MonkeyPatch.context() as patch:
+        if FAULT == "setup_connect":
+            def failed_connect(*args, **kwargs):
+                raise DriverFault(diagnostic())
+            patch.setattr(psycopg, "connect", failed_connect)
+        yield
+
 def test_actual(intake_blank_db, monkeypatch):
     fault = FAULT
     original_connect = intake_blank_db.connect
     original_execute = psycopg.Connection.execute
     original_fetch = psycopg.Cursor.fetchone
     original_rollback = psycopg.Connection.rollback
-    original_exit = psycopg.Connection.__exit__
+    original_commit = psycopg.Connection.commit
+    original_close = psycopg.Connection.close
+    original_cursor_execute = psycopg.Cursor.execute
     connections, fired, sink = [], set(), {}
     gate_rollback_calls = [0]
     def connect(**kwargs):
@@ -2247,35 +2340,55 @@ def test_actual(intake_blank_db, monkeypatch):
         connections.append(connection)
         return connection
     def execute(connection, statement, *args, **kwargs):
-        if statement == timing._ACTIVE_GATE_SQL and fault in ("execute", "execute_and_exit"):
+        if statement == timing._ACTIVE_GATE_SQL and fault in ("execute", "execute_and_rollback"):
             fired.add("execute")
             raise DriverFault(diagnostic())
         return original_execute(connection, statement, *args, **kwargs)
+    def cursor_execute(cursor, statement, *args, **kwargs):
+        if (fault == "unlock_before" and statement == "SELECT pg_advisory_unlock(%s)"
+                and "unlock_before" not in fired):
+            fired.add("unlock_before")
+            raise DriverFault(diagnostic())
+        return original_cursor_execute(cursor, statement, *args, **kwargs)
     def fetch(cursor, *args, **kwargs):
+        if (fault == "controller_fetch" and len(connections) >= 4
+                and cursor.connection is connections[3] and "controller_fetch" not in fired):
+            fired.add("controller_fetch")
+            raise DriverFault(diagnostic())
         if (fault == "fetch" and len(connections) >= 3
                 and cursor.connection is connections[2] and "fetch" not in fired):
             fired.add("fetch")
             raise DriverFault(diagnostic())
         return original_fetch(cursor, *args, **kwargs)
     def rollback(connection, *args, **kwargs):
-        if fault == "rollback_cleanup" and len(connections) >= 5 and connection is connections[4]:
+        if fault in ("rollback_cleanup", "background_rollback_and_cleanup") and len(connections) >= 5 and connection is connections[4]:
             gate_rollback_calls[0] += 1
-            if gate_rollback_calls[0] == 2:
-                fired.add("rollback_cleanup")
-                raise DriverFault(diagnostic())
+            if gate_rollback_calls[0] <= 2 and (fault == "background_rollback_and_cleanup" or gate_rollback_calls[0] == 2):
+                fired.add("rollback" if gate_rollback_calls[0] == 1 else "rollback_cleanup")
+                raise (DriverFault if gate_rollback_calls[0] == 1 else ExitFault)(diagnostic())
+        if fault == "execute_and_rollback" and len(connections) >= 3 and connection is connections[2]:
+            fired.add("rollback_cleanup")
+            raise ExitFault(diagnostic())
         if fault == "rollback" and len(connections) >= 3 and connection is connections[2] and "rollback" not in fired:
             fired.add("rollback")
             raise DriverFault(diagnostic())
         return original_rollback(connection, *args, **kwargs)
-    def exit(connection, *args):
-        if fault == "exit_before" and len(connections) >= 2 and connection is connections[1]:
-            fired.add("exit_before")
+    def commit(connection, *args, **kwargs):
+        if fault == "commit" and connection is connections[0]:
+            fired.add("commit")
             raise ExitFault(diagnostic())
-        result = original_exit(connection, *args)
-        if fault in ("exit", "execute_and_exit") and len(connections) >= 2 and connection is connections[1]:
-            fired.add("exit")
+        return original_commit(connection, *args, **kwargs)
+    def close(connection, *args, **kwargs):
+        result = original_close(connection, *args, **kwargs)
+        if fault == "close" and connection is connections[0] and "close" not in fired:
+            fired.add("close")
             raise ExitFault(diagnostic())
         return result
+    def forbidden_exit(connection, *args):
+        if connection in connections:
+            raise AssertionError("Direct controller used driver context exit")
+        return original_exit(connection, *args)
+    original_exit = psycopg.Connection.__exit__
     original_run = timing._run_pg16_wait_controls
     def run(*args, **kwargs):
         return original_run(*args, **kwargs, receipt_sink=sink)
@@ -2283,43 +2396,70 @@ def test_actual(intake_blank_db, monkeypatch):
     monkeypatch.setattr(psycopg.Connection, "execute", execute)
     monkeypatch.setattr(psycopg.Cursor, "fetchone", fetch)
     monkeypatch.setattr(psycopg.Connection, "rollback", rollback)
-    monkeypatch.setattr(psycopg.Connection, "__exit__", exit)
+    monkeypatch.setattr(psycopg.Connection, "commit", commit)
+    monkeypatch.setattr(psycopg.Connection, "close", close)
+    monkeypatch.setattr(psycopg.Cursor, "execute", cursor_execute)
+    monkeypatch.setattr(psycopg.Connection, "__exit__", forbidden_exit)
     monkeypatch.setattr(timing, "_run_pg16_wait_controls", run)
     try:
-        timing.test_pg16_wait_controls(intake_blank_db, monkeypatch, "lock" if fault in ("rollback", "rollback_cleanup") else "no_lock")
+        timing.test_pg16_wait_controls(intake_blank_db, monkeypatch, "lock" if fault in ("rollback", "rollback_cleanup", "background_rollback_and_cleanup") else "no_lock")
     finally:
         receipt = sink.get("receipt", {})
         Path(CLEANUP).write_text(json.dumps({
             "closed": all(c.closed for c in connections),
             "fired": sorted(fired),
             "stopped": receipt.get("sampler", {}).get("stopped"),
-            "thread_alive": bool(sink.get("probe") and sink["probe"].thread and sink["probe"].thread.is_alive()),
+            "thread_alive": any(t.is_alive() and (t.name == "parser-timing-sampler" or t.name.startswith("ThreadPoolExecutor")) for t in threading.enumerate()),
         }))
 '''.replace("FAULT", repr(fault)).replace("CLEANUP", repr(str(cleanup))))
-    junit = tmp_path / "direct.xml"
-    result = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", "-o", "addopts=", "--tb=long",
-         "-c", str(ROOT / "pyproject.toml"), f"--rootdir={tmp_path}",
-         f"--junitxml={junit}", str(source)],
-        cwd=ROOT, env={**os.environ, "PYTHONPATH": str(ROOT),
-                       "INTAKE_TEST_DATABASE_URL": intake_blank_db.url()},
-        capture_output=True, text=True, timeout=120,
-    )
+    junit = os.memfd_create("direct-control-junit")
+    try:
+        result = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", "-o", "addopts=", "--tb=long",
+             "-c", str(ROOT / "pyproject.toml"), f"--rootdir={tmp_path}",
+             f"--junitxml=/dev/fd/{junit}", str(source)],
+            cwd=ROOT, env={**os.environ, "PYTHONPATH": str(ROOT),
+                           "INTAKE_TEST_DATABASE_URL": intake_blank_db.url()},
+            pass_fds=(junit,), capture_output=True, text=True, timeout=120,
+        )
+        with os.fdopen(os.dup(junit), "rb") as stream:
+            stream.seek(0)
+            raw_junit = stream.read()
+        cases = _parse_junit(raw_junit)[0]
+    finally:
+        os.close(junit)
+    assert not (tmp_path / "direct.xml").exists()
+    assert marker not in json.dumps(cases)
+    if fault == "setup_connect":
+        # The unchanged shared fixture puts raw driver details in its skip.
+        # They stay in memory only; the existing JUnit projection discards them.
+        assert result.returncode == 0 and cases[0]["outcome"] == "skipped"
+        assert marker.encode() in raw_junit
+        rc, records, text = _run_nested_control_pytest(
+            source, tmp_path / "nested.jsonl", intake_blank_db.url(), delay_ms=0, sampler="off",
+        )
+        assert rc == 0 and marker not in text
+        assert not any(row.get("phase") == "call" for row in records)
+        return
     assert result.returncode == 1
-    junit_text = junit.read_text()
+    junit_text = raw_junit.decode()
     assert marker not in result.stdout + result.stderr + junit_text
     expected_stage = {"connect": "connect", "execute": "execute_or_fetch", "fetch": "execute_or_fetch",
-                      "rollback": "rollback", "rollback_cleanup": "rollback_cleanup", "exit": "context_exit",
-                      "exit_before": "context_exit", "execute_and_exit": "execute_or_fetch"}[fault]
+                      "rollback": "rollback", "rollback_cleanup": "rollback_cleanup", "commit": "commit",
+                      "close": "close", "execute_and_rollback": "execute_or_fetch",
+                      "background_rollback_and_cleanup": "rollback", "controller_fetch": "advisory_lock_acquire",
+                      "unlock_before": "advisory_lock_release"}[fault]
     assert expected_stage in junit_text
-    assert ("ExitFault" if fault in ("exit", "exit_before") else "DriverFault") in junit_text
-    assert ("40001" if fault in ("exit", "exit_before") else "08006") in junit_text
-    if fault == "execute_and_exit":
-        assert "context_exit" in junit_text and "ExitFault" in junit_text and "40001" in junit_text
+    assert ("ExitFault" if fault in ("commit", "close", "rollback_cleanup") else "DriverFault") in junit_text
+    assert ("40001" if fault in ("commit", "close", "rollback_cleanup") else "08006") in junit_text
+    if fault in ("execute_and_rollback", "background_rollback_and_cleanup"):
+        assert "rollback_cleanup" in junit_text and "ExitFault" in junit_text and "40001" in junit_text
     audit = json.loads(cleanup.read_text())
-    assert audit["closed"] and audit["stopped"] and not audit["thread_alive"]
-    assert audit["fired"] == (["execute", "exit"] if fault == "execute_and_exit" else [fault])
-    cases = _parse_junit(junit.read_bytes())[0]
+    assert audit["closed"] and not audit["thread_alive"]
+    assert audit["stopped"] is True or fault in ("commit", "close")
+    expected_fired = {"execute_and_rollback": ["execute", "rollback_cleanup"],
+                      "background_rollback_and_cleanup": ["rollback", "rollback_cleanup"]}.get(fault, [fault])
+    assert audit["fired"] == expected_fired
     summary = _summarize_nested_control_failure(result.returncode, [], cases)
     assert summary["exit_code"] == 1 and marker not in json.dumps(summary)
     with pytest.raises(AssertionError) as caught:
@@ -2327,7 +2467,8 @@ def test_actual(intake_blank_db, monkeypatch):
     assert marker not in str(caught.value) + (tmp_path / "nested.jsonl").read_text()
     assert json.loads(str(caught.value))["exit_code"] == 1
     audit = json.loads(cleanup.read_text())
-    assert audit["closed"] and audit["stopped"] and not audit["thread_alive"]
+    assert audit["closed"] and not audit["thread_alive"]
+    assert audit["stopped"] is True or fault in ("commit", "close")
 
 
 @pytest.mark.requires_live_env
