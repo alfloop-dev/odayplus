@@ -97,7 +97,7 @@ def stale_role_notification_reason(
     # stay constant while its review base changes. Legacy unbound envelopes
     # cannot supply a definite range (nor may rendering fill one from today).
     if task and (
-        str(task.get(config["schema"]["status_field"]) or "").lower() in review_statuses(config)
+        str(task.get((config.get("schema") or {}).get("status_field", "status")) or "").lower() in review_statuses(config)
         or queued.get("source_base") or queued.get("source_head")
     ):
         binding = _review_submission_binding(queued)

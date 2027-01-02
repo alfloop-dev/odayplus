@@ -6169,7 +6169,7 @@ def stale_dispatch_skip_message(
         if stale_reason:
             return f"Skipped stale queued wake event for {event.get('task_id') or 'unknown task'}: {stale_reason}"
         return None
-    dispatched = metadata.get("task") or {}
+    dispatched = metadata.get("task") or event.get("task") or {}
     task = task_map.get(str(event.get("task_id") or "")) or {}
     if reason == REASON_REVIEW_READY:
         binding = _review_submission_binding(dispatched)
