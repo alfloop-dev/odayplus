@@ -1417,52 +1417,10 @@ def test_prefixless_or_invalid_gcs_active_and_lineage_uris_rejected_with_zero_co
     assert bound["store"].get(bound["lease"]["lease_id"])["state"] == STATE_ISSUED
 
 
-def test_staging_initial_release_rejects_normalized_gcs_lineage_alias_without_consuming(
-    tmp_path: Path,
-) -> None:
-    """Alias URIs for the same GCS bucket/prefix are caught as staging's own store."""
-    from delivery_toolchain.release.check_runtime_admission import (
-        initial_release_admission_errors,
-    )
-
-    class _FakeStore:
-        def __init__(self, directory: str) -> None:
-            self.directory = directory
-
-        def list_keyed_records(self):
-            pytest.fail("same-store alias must not be read as production lineage")
-
-    manifest = {
-        "schema_version": 2,
-        "release_id": RELEASE_ID,
-        "candidate_sha": SHA,
-        "manifest_digest": "sha256:" + "a" * 64,
-        "initial_release_recovery": {"reason": "test"},
-    }
-    errors = initial_release_admission_errors(
-        manifest,
-        environment="staging",
-        receipt={"verified_at": datetime.now(UTC).isoformat()},
-        state_store=_FakeStore("gs://shared-bucket/staging-leases"),
-        lineage_state_store=_FakeStore("gs://shared-bucket//staging-leases///?env=prod#frag"),
-        now=datetime.now(UTC),
-    )
-    assert any("--lineage-state-uri names the staging lease store itself" in e for e in errors), errors
-
-    prod_errors = initial_release_admission_errors(
-        manifest,
-        environment="production",
-        receipt={"verified_at": datetime.now(UTC).isoformat()},
-        state_store=_FakeStore("gs://shared-bucket/prod-leases"),
-        lineage_state_store=_FakeStore("gs://shared-bucket/other-leases"),
-        now=datetime.now(UTC),
-    )
-    assert any("a different --lineage-state-uri is refused" in e for e in prod_errors), prod_errors
-
-
 @pytest.mark.parametrize("release_kind", ["ordinary", "initial"])
+@pytest.mark.parametrize("lineage_relation", ["same", "distinct"])
 def test_v23_single_value_rollback_allows_ordinary_staging_and_refuses_initial_release(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_kind: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_kind: str, lineage_relation: str,
 ) -> None:
     """Workflow shape check passes single-value rollback aliases; admission distinguishes ordinary vs initial."""
     import shutil
@@ -1470,6 +1428,8 @@ def test_v23_single_value_rollback_allows_ordinary_staging_and_refuses_initial_r
     import yaml
 
     from delivery_toolchain.release import check_runtime_admission as cra
+    from delivery_toolchain.release import probe_release_target_absence as probe
+    from delivery_toolchain.release import release_manifest as rm
 
     repo_root = Path(__file__).resolve().parents[2]
     workflow = yaml.safe_load((repo_root / ".github/workflows/deploy-dev.yml").read_text(encoding="utf-8"))
@@ -1478,7 +1438,7 @@ def test_v23_single_value_rollback_allows_ordinary_staging_and_refuses_initial_r
         if isinstance(s, dict) and s.get("name") == "Validate shared lease store configuration"
     )
     active_uri = "gs://bkt/shared"
-    lineage_alias = "gs://bkt//shared///?env=prod#frag"
+    lineage_alias = "gs://bkt//shared///?env=prod#frag" if lineage_relation == "same" else "gs://bkt/production"
     uv_bin = shutil.which("uv") or str(Path.home() / ".local" / "bin" / "uv")
     shape_proc = subprocess.run(
         ["bash", "-c", step["run"]],
@@ -1513,12 +1473,30 @@ def test_v23_single_value_rollback_allows_ordinary_staging_and_refuses_initial_r
     monkeypatch.setenv("ODP_RESIDENCY_APPROVED_BUCKETS_TW_ONLY", "odayplus-snapshots")
     if release_kind == "initial":
         manifest.pop("rollback_release", None)
-        manifest["initial_release_recovery"] = {
-            "reason": "test initial release under single-value rollback",
-            "target_environments": ["staging"],
-            "verified_absence": True,
+        names = rm.staging_release_target_names(manifest["release_id"])
+        readback = {
+            "kind": rm.INITIAL_RELEASE_READBACK_KIND,
+            "target_environment": "staging",
+            "project": "unit-test-staging",
+            "region": "asia-east1",
+            "probe_command": rm.INITIAL_RELEASE_PROBE_COMMAND,
+            "targets": [
+                {
+                    "component": component, "resource_kind": kind,
+                    "resource_name": names[component], "exists": False, "serving_traffic": False,
+                }
+                for component, kind in sorted(rm.INITIAL_RELEASE_TARGET_INVENTORY)
+            ],
         }
+        manifest["initial_release_recovery"] = rm.build_initial_release_recovery(
+            candidate_sha=candidate, components=manifest["components"],
+            target_environment="staging", absence_readback=readback,
+        )
+        # Replace only the external target read; the production probe builds
+        # and validates the complete digest-bound admission receipt below.
+        monkeypatch.setattr(probe, "probe_target_absence", lambda **_kw: readback)
     manifest["manifest_digest"] = compute_manifest_digest(manifest)
+    assert rm.validate_manifest(manifest, root=repo) == []
     manifest_path = tmp_path / "RELEASE_MANIFEST.json"
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
@@ -1550,32 +1528,39 @@ def test_v23_single_value_rollback_allows_ordinary_staging_and_refuses_initial_r
     lease_path = tmp_path / "lease.json"
     lease_path.write_text(json.dumps(lease), encoding="utf-8")
 
+    production_store = LeaseStateStore(tmp_path / "production-leases")
+    consumed = []
+    lineage_reads = []
+
     class _AliasedStore:
         def __init__(self, uri: str, *, require_existing: bool = True) -> None:
             self.directory = uri
+            self.backing = production_store if uri == "gs://bkt/production" else backing_store
 
         def get(self, lease_id: str):
-            return backing_store.get(lease_id)
+            return self.backing.get(lease_id)
 
         def consume(self, presented, **kwargs):
-            return backing_store.consume(presented, **kwargs)
+            consumed.append(self.directory)
+            return self.backing.consume(presented, **kwargs)
 
         def list_keyed_records(self):
-            return backing_store.list_keyed_records()
+            assert release_kind == "initial" and lineage_relation == "distinct"
+            assert self.backing is production_store
+            lineage_reads.append(self.directory)
+            return self.backing.list_keyed_records()
 
     receipt_path = tmp_path / "receipt.json"
     initial_receipt_path = tmp_path / "initial-receipt.json"
-    initial_receipt_path.write_text(
-        json.dumps({
-            "schema_version": 1,
-            "environment": "staging",
-            "candidate_sha": candidate,
-            "manifest_digest": manifest["manifest_digest"],
-            "verified_at": datetime.now(UTC).isoformat(),
-            "targets_absent": True,
-        }),
-        encoding="utf-8",
-    )
+    if release_kind == "initial":
+        initial_receipt = probe.verify_manifest_recovery(
+            manifest, environment="staging", project="unit-test-staging",
+            region="asia-east1", targets={}, staging_release_id=manifest["release_id"],
+        )
+        assert rm.initial_release_verification_errors(
+            initial_receipt, manifest=manifest, environment="staging", now=datetime.now(UTC),
+        ) == []
+        initial_receipt_path.write_text(json.dumps(initial_receipt), encoding="utf-8")
     monkeypatch.setattr(cra, "LeaseStateStore", _AliasedStore)
     orig_admit_release = cra.admit_release
     monkeypatch.setattr(
@@ -1607,12 +1592,17 @@ def test_v23_single_value_rollback_allows_ordinary_staging_and_refuses_initial_r
 
     rc = main(argv)
     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-    if release_kind == "ordinary":
+    if release_kind == "ordinary" or lineage_relation == "distinct":
         assert rc == 0, receipt
-        assert receipt["admitted"] is True
+        assert receipt["admitted"] is True and receipt["errors"] == []
+        assert consumed == [active_uri]
         assert backing_store.get(lease["lease_id"])["state"] == STATE_CONSUMED
     else:
         assert rc == 1, receipt
         assert receipt["admitted"] is False
-        assert any("--lineage-state-uri names the staging lease store itself" in e for e in receipt["errors"]), receipt["errors"]
+        assert len(receipt["errors"]) == 1, receipt["errors"]
+        assert "--lineage-state-uri names the staging lease store itself" in receipt["errors"][0]
+        assert consumed == []
         assert backing_store.get(lease["lease_id"])["state"] == STATE_ISSUED
+    assert lineage_reads == ([lineage_alias] if release_kind == "initial" and lineage_relation == "distinct" else [])
+    assert production_store.list_records() == []

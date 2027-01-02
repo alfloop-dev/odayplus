@@ -178,6 +178,10 @@ task 的檔案範圍內）。在它們被建立並填入變數之前，build 階
    不使用被拒設定的活動路徑（含輪替）。未啟用 issuer 的一般 Supervisor 啟動保留既有行為。
    缺少 `ODP_RELEASE_LEASE_PUBLIC_KEY`、設定與磁碟 canonical config／`config.local.json`
    overlay 漂移、或公鑰與簽署私鑰不符，均拒絕簽發並保證零新增耐久租約。
+   兩入口的任務、核准身分、blocker、依賴及封存依賴預讀均使用同份可信設定的
+   `schema.tasks_path`／`schema.task_id_field`；自訂欄位不回落至同名的 `tasks`／`id`
+   副本。封存檔仍遵循既有固定 `task_id`／`task.id` envelope 與 correction 契約，
+   不用目前 live schema 重新解釋歷史封存身分。
 
    這四個來源參數只用來核對，不會被採用；`issue` 也不接受 `--status`、`--registry`、
    `--manifest`、`--archive-dir` 或 `--release-sha`。以下兩類拒絕都保證**零新增耐久租約與零派送**：
