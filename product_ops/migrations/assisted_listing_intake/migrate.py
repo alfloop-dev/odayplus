@@ -59,6 +59,12 @@ FINDING_TYPE_MAP = {
     "MISSING_SHADOW_PROOF": "COUNT_MISMATCH",
 }
 
+ALLOWED_CANDIDATE_STATUS_MAP: dict[str, str] = {
+    "CANDIDATE": "NEW",
+    "new": "NEW",
+    "NEW": "NEW",
+}
+
 SOURCE_KIND_MAP = {
     "legacy_listing": "legacy_listing",
     "legacy_candidate": "legacy_candidate",
@@ -3107,7 +3113,8 @@ class IntakeMigrator:
                         resource_mapped_records["legacy_candidate"] += 1
                         continue
 
-                if status not in ("CANDIDATE", "new", "NEW"):
+                persisted_candidate_status = ALLOWED_CANDIDATE_STATUS_MAP.get(status)
+                if persisted_candidate_status is None:
                     findings_count += 1
                     quarantined_count += 1
                     resource_quarantined["legacy_candidate"] += 1
@@ -3118,7 +3125,7 @@ class IntakeMigrator:
                         target_ids=[candidate_uuid],
                         finding_type="STATE_MAPPING_CONFLICT",
                         severity="BLOCKING",
-                        expected={"candidate_status": ["CANDIDATE", "new", "NEW"]},
+                        expected={"candidate_status": list(ALLOWED_CANDIDATE_STATUS_MAP)},
                         actual={"candidate_status": status},
                     )
                     continue
@@ -3222,7 +3229,7 @@ class IntakeMigrator:
                         listing_uuid,
                         decision_uuid,
                         "ODAY_G2",
-                        "NEW" if status in ("CANDIDATE", "new", "NEW") else "REJECTED",
+                        persisted_candidate_status,
                     ),
                     tenant_id=i_tenant,
                     created_mapping=("candidate", c_id),
@@ -4424,7 +4431,12 @@ def main() -> None:
     import os
     import sys
 
-    dsn = args.db_dsn or os.environ.get("ODAY_DATABASE_URL") or os.environ.get("INTAKE_TEST_DATABASE_URL") or os.environ.get("DATABASE_URL")
+    env_dsn = (
+        os.environ.get("ODAY_DATABASE_URL")
+        or os.environ.get("INTAKE_TEST_DATABASE_URL")
+        or os.environ.get("DATABASE_URL")
+    )
+    dsn = args.db_dsn or (None if args.sqlite_path else env_dsn)
 
     if args.action == "inventory":
         # Branch before connecting the writable migrator or applying any schema.
@@ -4470,6 +4482,8 @@ def main() -> None:
         return
     if args.rollback_copy_path:
         parser.error("--rollback-copy-path is only valid for isolated rollback proof")
+    if args.db_dsn and args.sqlite_path:
+        parser.error("Specify either --db-dsn or --sqlite-path, not both")
     if not dsn and not args.sqlite_path:
         print("Error: No database connection target provided. Specify --db-dsn/--dsn, --sqlite-path, or set ODAY_DATABASE_URL.", file=sys.stderr)
         sys.exit(1)

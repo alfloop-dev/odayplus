@@ -3850,6 +3850,7 @@ def test_cross_month_intake_order_independent(months_order):
 
 
 def test_cli_verify_fails_nonzero_and_persists_blocking_findings_sqlite(tmp_path):
+    import os
     import sqlite3
     import subprocess
     import sys
@@ -3865,12 +3866,31 @@ def test_cli_verify_fails_nonzero_and_persists_blocking_findings_sqlite(tmp_path
         }),
         encoding="utf-8",
     )
+    # Reproduce CI product-db env vars to prove explicit --sqlite-path is never hijacked.
+    poisoned_env = {
+        **os.environ,
+        "ODAY_DATABASE_URL": "postgresql://invalid.invalid/should_not_be_used",
+        "INTAKE_TEST_DATABASE_URL": "postgresql://invalid.invalid/should_not_be_used",
+        "DATABASE_URL": "postgresql://invalid.invalid/should_not_be_used",
+    }
+
+    both = subprocess.run(
+        [
+            sys.executable, "-m", "product_ops.migrations.assisted_listing_intake.migrate",
+            "--action", "backfill", "--tenant-id", tenant,
+            "--db-dsn", "postgresql://invalid.invalid/conflict",
+            "--sqlite-path", str(db), "--input-file", str(inp),
+        ],
+        capture_output=True, text=True, check=False, env=poisoned_env,
+    )
+    assert both.returncode != 0
+
     bf = subprocess.run(
         [
             sys.executable, "-m", "product_ops.migrations.assisted_listing_intake.migrate",
             "--action", "backfill", "--tenant-id", tenant, "--sqlite-path", str(db), "--input-file", str(inp),
         ],
-        capture_output=True, text=True, check=False,
+        capture_output=True, text=True, check=False, env=poisoned_env,
     )
     assert bf.returncode == 0, bf.stderr
 
@@ -3884,7 +3904,7 @@ def test_cli_verify_fails_nonzero_and_persists_blocking_findings_sqlite(tmp_path
             sys.executable, "-m", "product_ops.migrations.assisted_listing_intake.migrate",
             "--action", "verify", "--tenant-id", tenant, "--sqlite-path", str(db),
         ],
-        capture_output=True, text=True, check=False,
+        capture_output=True, text=True, check=False, env=poisoned_env,
     )
     assert ver.returncode != 0
     payload = json.loads(ver.stdout)
@@ -3962,13 +3982,14 @@ def test_cli_verify_fails_nonzero_and_persists_blocking_findings_pg(intake_blank
         assert persisted >= 1
 
 
-def test_candidate_uppercase_new_status_persists_new_and_passes_resume_and_shadow(conn):
+@pytest.mark.parametrize("raw_status", ["CANDIDATE", "new", "NEW"])
+def test_candidate_uppercase_new_status_persists_new_and_passes_resume_and_shadow(conn, raw_status):
     import sqlite3
 
     tenant = "00000000-0000-0000-0000-000000000001"
-    intake = _shared_url_intake("IN-UPPER-NEW", "SRC-591", target_listing_id="L-UPPER-NEW")
-    listing = _shared_url_listing("L-UPPER-NEW", "SRC-591", "prov-upper-new")
-    candidate = {"id": "CS-UPPER-NEW", "listingId": "L-UPPER-NEW", "status": "NEW"}
+    intake = _shared_url_intake(f"IN-{raw_status}", "SRC-591", target_listing_id=f"L-{raw_status}")
+    listing = _shared_url_listing(f"L-{raw_status}", "SRC-591", f"prov-{raw_status}")
+    candidate = {"id": f"CS-{raw_status}", "listingId": f"L-{raw_status}", "status": raw_status}
 
     # PostgreSQL
     pg_m = IntakeMigrator(conn)
@@ -3983,7 +4004,13 @@ def test_candidate_uppercase_new_status_persists_new_and_passes_resume_and_shado
     assert pg_resume["counts"]["candidates_mapped_records"] == 1
     assert pg_resume["counts"]["candidates_quarantined"] == 0
     _assert_candidate_denominator(pg_resume["counts"])
-    assert IntakeMigrator(conn).verify_shadow_comparison(tenant)["shadow_comparison_success"] is True
+    pg_shadow = IntakeMigrator(conn).verify_shadow_comparison(tenant)
+    assert pg_shadow["shadow_comparison_success"] is True
+    assert pg_shadow["blocking_findings"] == 0
+    assert conn.execute(
+        "SELECT COUNT(*) FROM workflow.reconciliation_findings "
+        "WHERE status = 'OPEN' AND NOT (source_id = 'parser_release' AND severity = 'WARNING')"
+    ).fetchone()[0] == 0
 
     # Isolated SQLite
     sq = sqlite3.connect(":memory:")
@@ -4000,7 +4027,40 @@ def test_candidate_uppercase_new_status_persists_new_and_passes_resume_and_shado
         assert sr_resume["counts"]["candidates_mapped_records"] == 1
         assert sr_resume["counts"]["candidates_quarantined"] == 0
         _assert_candidate_denominator(sr_resume["counts"])
-        assert IntakeMigrator(sq).verify_shadow_comparison(tenant)["shadow_comparison_success"] is True
+        sq_shadow = IntakeMigrator(sq).verify_shadow_comparison(tenant)
+        assert sq_shadow["shadow_comparison_success"] is True
+        assert sq_shadow["blocking_findings"] == 0
+        assert sq.execute(
+            "SELECT COUNT(*) FROM reconciliation_findings "
+            "WHERE status = 'OPEN' AND NOT (source_id = 'parser_release' AND severity = 'WARNING')"
+        ).fetchone()[0] == 0
+    finally:
+        sq.close()
+
+
+def test_candidate_invalid_status_quarantined_without_partial_writes(conn):
+    import sqlite3
+
+    tenant = "00000000-0000-0000-0000-000000000001"
+    intake = _shared_url_intake("IN-INVALID-ST", "SRC-591", target_listing_id="L-INVALID-ST")
+    listing = _shared_url_listing("L-INVALID-ST", "SRC-591", "prov-invalid-st")
+    candidate = {"id": "CS-INVALID-ST", "listingId": "L-INVALID-ST", "status": "UNKNOWN_STATE"}
+
+    pg_res = IntakeMigrator(conn).backfill([intake], [listing], [candidate], tenant_id=tenant)
+    assert pg_res["counts"]["candidates_mapped_records"] == 0
+    assert pg_res["counts"]["candidates_quarantined"] == 1
+    _assert_candidate_denominator(pg_res["counts"])
+    assert conn.execute("SELECT COUNT(*) FROM expansion.candidate_sites").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM expansion.promotion_decisions").fetchone()[0] == 0
+
+    sq = sqlite3.connect(":memory:")
+    try:
+        sq_res = IntakeMigrator(sq).backfill([intake], [listing], [candidate], tenant_id=tenant)
+        assert sq_res["counts"]["candidates_mapped_records"] == 0
+        assert sq_res["counts"]["candidates_quarantined"] == 1
+        _assert_candidate_denominator(sq_res["counts"])
+        assert sq.execute("SELECT COUNT(*) FROM candidate_sites").fetchone()[0] == 0
+        assert sq.execute("SELECT COUNT(*) FROM promotion_decisions").fetchone()[0] == 0
     finally:
         sq.close()
 
