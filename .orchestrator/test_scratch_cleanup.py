@@ -1211,6 +1211,109 @@ sc.Sweep._delete_quarantined_contents = delete
         self.assertEqual(self.cycle(), 0)
         self.assertEqual(len(self.rows()), len(prev_rows) + 1)
 
+    def test_pending_audit_survives_retention_through_formal_apply_recovery(self) -> None:
+        self.config["worker_scratch_cleanup"]["log_retention_days"] = 2
+        pending = self.report_dir / "release-pending.json"
+        for unknown in (False, True):
+            with self.subTest(unknown=unknown):
+                root = self.fill(self.tmp("retention-" + str(unknown)), self.SMALL)
+                if unknown:
+                    inject = (
+                        "real_unlink = os.unlink\n"
+                        "def interrupted(*args, **kwargs):\n"
+                        "    result = real_unlink(*args, **kwargs)\n"
+                        "    os.kill(os.getpid(), signal.SIGKILL)\n"
+                        "os.unlink = interrupted\n"
+                    )
+                else:
+                    inject = (
+                        "real_log = sc.Sweep._append_log\n"
+                        "def interrupted(self, row):\n"
+                        "    result = real_log(self, row)\n"
+                        "    if result and not row.get('partial'):\n"
+                        "        os.kill(os.getpid(), signal.SIGKILL)\n"
+                        "    return result\n"
+                        "sc.Sweep._append_log = interrupted\n"
+                    )
+                self.assertEqual(self.cycle(inject), -signal.SIGKILL)
+                self.assertTrue(pending.exists())
+                release_id = json.loads(pending.read_text())["id"]
+                # First recovery records the unknown prefix, but cannot mutate.
+                hold = "sc.Sweep._mutation_isolation_refusal = lambda *a, **k: 'unisolated_same_uid'"
+                self.assertEqual(self.cycle(hold), 0)
+                self.assertTrue(pending.exists())
+                rows_before = self.rows()
+                self.assertEqual(any(r.get("reclaimed_unknown") for r in rows_before), unknown)
+                daily = next(self.report_dir.glob("[0-9]*.jsonl"))
+                old_log = daily.with_name("20000101.jsonl")
+                daily.rename(old_log)
+                old_bytes = old_log.read_bytes()
+                expired = time.time() - 3 * 86400
+                os.utime(old_log, (expired, expired))
+                unrelated = old_log.with_name("19990101.jsonl")
+                unrelated.write_text(json.dumps({"id": "unrelated"}) + "\n")
+                os.utime(unrelated, (expired, expired))
+                # A normal successful --apply must retain the pending dependency,
+                # while still pruning unrelated expired evidence.
+                self.assertEqual(self.cycle(hold), 0)
+                self.assertTrue(old_log.exists(), "pending dependency was pruned")
+                self.assertEqual(old_log.read_bytes(), old_bytes)
+                self.assertFalse(unrelated.exists())
+                self.assertEqual(self.rows(), rows_before)
+                self.assertEqual(self.cycle(), 0)
+                self.assertFalse(root.exists())
+                self.assertEqual(pending.exists(), unknown)
+                if unknown:
+                    self.assertTrue(old_log.exists())
+                    sw = self.make()
+                    sw.report_dir = self.report_dir
+                    self.assertFalse(sw._is_booked_complete(release_id))
+                    self.assertTrue(any(r.get("continued_from") == release_id and not r.get("partial") for r in self.rows()))
+                    recovered = self.rows()
+                    # A complete remainder must never erase the unknown prefix,
+                    # including after another retention sweep.
+                    self.assertEqual(self.cycle(), 0)
+                    self.assertEqual(self.rows(), recovered)
+                    self.assertTrue(pending.exists())
+                    self.assertFalse(sw._is_booked_complete(release_id))
+                else:
+                    self.assertFalse(old_log.exists(), "settled logs should expire normally")
+                    self.assertEqual(self.cycle(), 0)
+                    self.assertEqual(self.rows(), [])
+
+    def test_log_pruning_keeps_continuations_and_unreadable_pending_evidence(self) -> None:
+        self.report_dir.mkdir(parents=True)
+        pending_dir = self.report_dir / "pending"
+        pending_dir.mkdir()
+        pending = pending_dir / "release.json"
+        pending.write_text(json.dumps({"id": "unfinished"}))
+        logs = [self.report_dir / f"2000010{i}.jsonl" for i in range(1, 5)]
+        for path, text in zip(logs, (
+            json.dumps({"id": "unfinished", "reclaimed_unknown": True}),
+            json.dumps({"id": "remainder", "continued_from": "unfinished"}),
+            '{"id": "cut-short',
+            json.dumps({"id": "unrelated"}),
+        ), strict=True):
+            path.write_text(text + "\n")
+            os.utime(path, (1, 1))
+        scratch.prune_sweep_logs(self.report_dir, 2)
+        self.assertEqual([p.exists() for p in logs], [True, True, True, False])
+        for bad in ('{"id":', '{}', '[]', '{"id": 123}'):
+            with self.subTest(bad=bad):
+                pending.write_text(bad)
+                logs[-1].write_text('{"id": "unrelated"}\n')
+                os.utime(logs[-1], (1, 1))
+                scratch.prune_sweep_logs(self.report_dir, 2)
+                self.assertTrue(all(p.exists() for p in logs))
+        pending.unlink()
+        legacy = self.report_dir / "release-pending.json"
+        legacy.write_text('{"id": "unfinished"}')
+        scratch.prune_sweep_logs(self.report_dir, 2)
+        self.assertTrue(logs[1].exists())
+        legacy.unlink()
+        scratch.prune_sweep_logs(self.report_dir, 2)
+        self.assertFalse(any(p.exists() for p in logs))
+
     def test_a_line_a_kill_cut_short_neither_counts_nor_spoils_the_next(self) -> None:
         self.unpacked()
         self.assertEqual(self.cycle(self.INTERRUPT.format(at=3, signal="SIGKILL")), -signal.SIGKILL)

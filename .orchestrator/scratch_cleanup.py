@@ -5665,15 +5665,54 @@ def verify_publications(report_dir: Path, *, manual: bool = False) -> dict[str, 
 
 
 def prune_sweep_logs(report_dir: Path, retention_days: float) -> None:
-    """Remove expired daily sweep audit logs only. Immutable `runs/` pairs and `last-kept.jsonl` stay."""
+    """Expire daily logs only after their pending recovery dependencies are settled.
+
+    Recovery reads both `id` and `continued_from`, including unknown-prefix rows.
+    Keep that same evidence while a pending record exists, even when a complete
+    continuation has been booked. Unreadable/unbound pending means no log can be
+    proven unrelated. Immutable `runs/` pairs and `last-kept.jsonl` always stay.
+    Called under the apply sweep lock, after recovery and durable publication.
+    """
+    pending_ids: set[str] = set()
+    try:
+        pending_dir = report_dir / "pending"
+        pending_files = [report_dir / "release-pending.json"]
+        if os.path.lexists(pending_dir):
+            if pending_dir.is_symlink() or not pending_dir.is_dir():
+                return
+            pending_files.extend(pending_dir.glob("*.json"))
+        for pending in pending_files:
+            try:
+                info = pending.lstat()
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                return
+            record = json.loads(pending.read_text(encoding="utf-8"))
+            release_id = record.get("id") if isinstance(record, dict) else None
+            if not isinstance(release_id, str) or not release_id.strip():
+                return
+            pending_ids.add(release_id)
+    except (OSError, ValueError):
+        return  # Evidence of an unresolved release must outlive a failed read.
+
     cutoff = time.time() - retention_days * 86400.0
     for old in report_dir.glob("[0-9]*.jsonl"):
         try:
-            mtime = old.stat().st_mtime
-        except FileNotFoundError:
-            continue
-        if mtime < cutoff:
+            info = old.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_mtime >= cutoff:
+                continue
+            if pending_ids:
+                rows = [json.loads(line) for line in old.read_text(encoding="utf-8").splitlines()]
+                if any(
+                    not isinstance(row, dict)
+                    or any(row.get(field) in pending_ids for field in ("id", "continued_from"))
+                    for row in rows
+                ):
+                    continue
             old.unlink(missing_ok=True)
+        except (OSError, ValueError, TypeError):
+            continue  # Torn or unreadable evidence is not proven unrelated.
 
 
 def main() -> int:
