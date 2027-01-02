@@ -4753,6 +4753,7 @@ def _process_single_release_task(
         ):
             # A second CAS rejection is terminal for this cycle: never dispatch.
             return changed, None, [_AUTHORIZATION_CHANGED]
+    changed = True
     _write_activity(config, "release_lease_issued", task_id=task_id, record=issued_record)
     delivered_change, delivered_lease, delivery_errors = _deliver_issued_release(
         config, task_id=task_id, fingerprint=fingerprint, issuer=issuer,

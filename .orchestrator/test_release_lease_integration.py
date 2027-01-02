@@ -4522,13 +4522,24 @@ def test_default_entry_lease_is_read_again_before_dispatch(
     monkeypatch.setattr(store, "get", get)
     revocations = _count_revocations(harness, monkeypatch)
     assert default_entry["run"](commit=commit)
-    broken.clear()
     record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
+    if change == "lookup_failed":
+        assert record["state"] == "issued" and record["dispatch"] == "pending"
+        assert record["receipt"]["errors"] == []
+        assert "dispatch" not in default_entry["calls"] and revocations == []
+        settled = harness["status_path"].read_bytes(), harness["activity_path"].read_bytes()
+        assert not default_entry["run"]()
+        assert settled == (harness["status_path"].read_bytes(), harness["activity_path"].read_bytes())
+        broken.clear()
+        assert default_entry["run"]()
+        assert len(default_entry["dispatched"]) == 1
+        assert default_entry["dispatched"][0]["lease_id"] == changed[0][0]
+        assert default_entry["calls"].count("secret") == (path == "fresh")
+        assert not default_entry["run"]() and revocations == []
+        assert len(default_entry["dispatched"]) == 1
+        return
     assert record["state"] == "blocked"
-    expected = (
-        [_LOOKUP_FAILED] if change == "lookup_failed"
-        else [_CONFLICT, _ALREADY_USED if change in {"consumed", "revoked"} else _HISTORICAL_CORRUPTED]
-    )
+    expected = [_CONFLICT, _ALREADY_USED if change in {"consumed", "revoked"} else _HISTORICAL_CORRUPTED]
     # The final history pass uses the native verifier too, retaining its safe
     # signature classification rather than collapsing it into a generic fault.
     if change in {"bad_signature", "missing_signature"}:
@@ -4656,9 +4667,23 @@ def test_default_entry_final_durable_read_reloads_exact_authorization(
     monkeypatch.setattr(store, "get", get)
     assert default_entry["run"]()
     assert competing and _read_status(harness) == competing[0]
-    assert not default_entry["run"]()
-    assert _read_status(harness) == competing[0]
     assert "dispatch" not in default_entry["calls"]
+    if change == "receipt_replaced":
+        # This cycle cannot overwrite the competing receipt. On a later cycle
+        # its explicit pending checkpoint may resume the same valid original,
+        # retaining the competing writer's audit field and never re-signing.
+        original_id = competing[0]["tasks"][1][bridge.ISSUANCE_FIELD]["receipt"]["lease_id"]
+        assert default_entry["run"]()
+        record = _read_status(harness)["tasks"][1][bridge.ISSUANCE_FIELD]
+        assert record["operator_audit"] == "competing-writer"
+        assert len(default_entry["dispatched"]) == 1
+        assert default_entry["dispatched"][0]["lease_id"] == original_id
+        assert not default_entry["run"]()
+        assert len(default_entry["dispatched"]) == 1
+    else:
+        assert not default_entry["run"]()
+        assert _read_status(harness) == competing[0]
+        assert "dispatch" not in default_entry["calls"]
     assert default_entry["calls"].count("secret") == (path == "fresh")
 
 
