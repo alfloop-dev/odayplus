@@ -3818,14 +3818,16 @@ def test_persisted_proof_full_quarantine_and_partial_resume_retain_unsubmitted_c
     assert verify["blocking_findings"] >= 1
 
 
+@pytest.mark.parametrize("same_listing", [False, True])
 @pytest.mark.parametrize("months_order", [("2026-07", "2026-08"), ("2026-08", "2026-07")])
-def test_cross_month_intake_order_independent(months_order):
+def test_cross_month_intake_order_independent(months_order, same_listing):
     import sqlite3
 
     tenant = "00000000-0000-0000-0000-000000000001"
     intakes = []
     for mo in months_order:
-        row = _shared_url_intake(f"IN-MO-{mo}", "SRC-591", target_listing_id="L-MO")
+        target = "L-MO" if same_listing or mo == "2026-07" else "L-AUGUST"
+        row = _shared_url_intake(f"IN-MO-{mo}", "SRC-591", target_listing_id=target)
         row["submittedAt"] = f"{mo}-14T06:10:00Z"
         row["capturedAt"] = f"{mo}-14T06:11:00Z"
         row["observedAt"] = f"{mo}-14T06:11:00Z"
@@ -3837,10 +3839,12 @@ def test_cross_month_intake_order_independent(months_order):
     try:
         m = IntakeMigrator(conn)
         res = m.backfill(intakes, [listing], [candidate], tenant_id=tenant, month="2026-07")
-        assert res["counts"]["candidates_mapped_records"] == 1
-        assert res["counts"]["candidates_quarantined"] == 0
+        mapped = 0 if same_listing else 1
+        assert res["counts"]["candidates_mapped_records"] == mapped
+        assert res["counts"]["candidates_quarantined"] == 1 - mapped
         _assert_candidate_denominator(res["counts"])
-        assert m.verify_shadow_comparison(tenant)["shadow_comparison_success"] is True
+        assert conn.execute("SELECT COUNT(*) FROM promotion_decisions").fetchone()[0] == mapped
+        assert m.verify_shadow_comparison(tenant)["shadow_comparison_success"] is bool(mapped)
     finally:
         conn.close()
 
@@ -4106,6 +4110,26 @@ class _AttributionStore:
         selected = {"tenant_id": ATTRIBUTION_TENANT, "source_id": source_id, "month": month}
         return next(proof for proof in proofs if proof["selectors"] == selected)
 
+    def receipts(self):
+        rows = self.read("SELECT finding_id, expected FROM workflow.reconciliation_findings WHERE severity='INFO'")
+        return {str(r["finding_id"]): json.loads(r["expected"]) if isinstance(r["expected"], str) else r["expected"]
+                for r in rows}
+
+    def save_receipt(self, finding_id, receipt):
+        self.execute("UPDATE workflow.reconciliation_findings SET expected=%s, actual=%s WHERE finding_id=%s",
+                     (json.dumps(receipt), json.dumps(receipt), finding_id))
+
+    def cli(self, action, *extra):
+        import os
+        import subprocess
+        import sys
+
+        env = {k: v for k, v in os.environ.items() if not k.endswith("DATABASE_URL")}
+        return subprocess.run(
+            [sys.executable, "-m", "product_ops.migrations.assisted_listing_intake.migrate", "--action", action,
+             "--tenant-id", ATTRIBUTION_TENANT, *self.cli_target, *extra],
+            capture_output=True, text=True, check=False, env=env)
+
     def blocking(self, source_id=None):
         rows = self.read(
             "SELECT source_id, finding_type, expected, actual FROM workflow.reconciliation_findings "
@@ -4135,8 +4159,11 @@ def attribution(request, tmp_path):
     if request.param == "sqlite":
         path = tmp_path / "attribution.sqlite3"
         store = _AttributionStore(lambda: sqlite3.connect(path))
+        store.cli_target = ("--sqlite-path", str(path))
     else:
-        store = _AttributionStore(request.getfixturevalue("intake_blank_db").connect)
+        database = request.getfixturevalue("intake_blank_db")
+        store = _AttributionStore(database.connect)
+        store.cli_target = ("--db-dsn", database.url())
     store.engine = request.param
     try:
         yield store
@@ -4159,6 +4186,42 @@ def _one_case(store, suffix="1", **intake_changes):
                                    target_listing_id=f"L-{suffix}"), **intake_changes}
     listing = _shared_url_listing(f"L-{suffix}", "SRC-591", f"prov-{suffix}", url=f"https://591.com.tw/case-{suffix}.html")
     return intake, listing, {"id": f"C-{suffix}", "listingId": f"L-{suffix}"}
+
+
+EARLIER_HISTORY = ("id", "tenantId", "stage", "submittedAt", "submittedBy", "intakeMethod", "version",
+                   "sourcePolicyState", "originalUrl", "canonicalUrl", "sourceId")
+EARLIER_RECEIPT = {
+    "tenant_id", "source_id", "month", "month_basis", "partition_key", "selectors", "mapping_manifest", "proof_scope",
+    "listing_ids", "candidate_ids", "listings_mapped_records", "candidates_mapped_records",
+    *(f"{kind}{part}" for kind in ("intakes", "listings", "candidates")
+      for part in ("", "_sha256", "_received", "_quarantined", "_excluded")),
+}
+
+
+def _as_earlier_version(store):
+    """Rewrite this store to exactly what the version before per-record receipts saved.
+
+    That version kept no Intake target in the first transition, and only
+    totals plus Listing and Candidate IDs in the receipt.
+    """
+    from modules.listing.application.native_intake_retrieval_policy import canonical_sha256
+    from product_ops.migrations.assisted_listing_intake.migrate import _mapping_row_sha256
+
+    for row in store.read("SELECT transition_id, reason_text FROM intake.intake_stage_transitions"):
+        reason = json.loads(row["reason_text"])
+        reason["source_history"] = {key: reason["source_history"][key] for key in EARLIER_HISTORY}
+        store.execute("UPDATE intake.intake_stage_transitions SET reason_text=%s WHERE transition_id=%s",
+                      (json.dumps(reason), str(row["transition_id"])))
+    digests = {str(row["transition_id"]): _mapping_row_sha256(row)
+               for row in store.read("SELECT * FROM intake.intake_stage_transitions")}
+    for finding_id, receipt in store.receipts().items():
+        earlier = {key: value for key, value in receipt.items() if key in EARLIER_RECEIPT}
+        assert set(earlier) == EARLIER_RECEIPT
+        manifest = earlier["mapping_manifest"]
+        for entry in manifest["entries"]:
+            entry["created_row_sha256"] = digests.get(entry["target_id"], entry["created_row_sha256"])
+        manifest["sha256"] = canonical_sha256({key: value for key, value in manifest.items() if key != "sha256"})
+        store.save_receipt(finding_id, earlier)
 
 
 def _assert_conserved(proof):
@@ -4359,6 +4422,11 @@ def _tamper(store, case):
         "intake_target_cleared": ("UPDATE intake.intakes SET resolved_listing_id=NULL, processing_state='CANCELLED' WHERE intake_id=%s", (ids["intake"],)),
         "match_case_rejected": ("UPDATE identity.match_cases SET status='REJECTED' WHERE match_case_id=%s", (ids["match_case"],)),
         "match_case_outcome": ("UPDATE identity.match_cases SET outcome='QUARANTINED' WHERE match_case_id=%s", (ids["match_case"],)),
+        "match_case_revision": ("UPDATE identity.match_cases SET outcome='REVISION' WHERE match_case_id=%s", (ids["match_case"],)),
+        "match_case_missing": ("DELETE FROM identity.match_cases WHERE match_case_id=%s", (ids["match_case"],)),
+        "intake_submitted_at": ("UPDATE intake.intakes SET submitted_at=%s WHERE intake_id=%s", ("2026-08-14T06:10:00+00:00", ids["intake"])),
+        "listing_source": ("UPDATE expansion.listings SET source_id='SRC-BROKER' WHERE listing_id=%s", (ids["listing"],)),
+        "listing_url": ("UPDATE expansion.listings SET canonical_url_sha256=%s WHERE listing_id=%s", ("e" * 64, ids["listing"])),
         "promotion_intake": ("UPDATE expansion.promotion_decisions SET intake_id=%s WHERE promotion_decision_id=%s", (other["intake"], ids["promotion"])),
         "promotion_listing": ("UPDATE expansion.promotion_decisions SET listing_id=%s WHERE promotion_decision_id=%s", (other["listing"], ids["promotion"])),
         "promotion_failed": ("UPDATE expansion.promotion_decisions SET status='FAILED' WHERE promotion_decision_id=%s", (ids["promotion"],)),
@@ -4380,7 +4448,8 @@ def _tamper(store, case):
 
 TAMPERED_FACTS = (
     "transition_target", "intake_deleted", "intake_source", "intake_source_blocked", "intake_url", "intake_target",
-    "intake_target_cleared", "match_case_rejected", "match_case_outcome", "promotion_intake", "promotion_listing",
+    "intake_target_cleared", "match_case_rejected", "match_case_outcome", "match_case_revision", "match_case_missing",
+    "intake_submitted_at", "listing_source", "listing_url", "promotion_intake", "promotion_listing",
     "promotion_failed", "promotion_type", "candidate_decision", "candidate_rejected", "candidate_missing",
     "audit_digest", "audit_result", "audit_decision", "audit_missing", "outbox_status", "outbox_type", "outbox_missing",
 )
@@ -4439,11 +4508,7 @@ def test_other_migration_reference_cannot_adopt_a_rebound_candidate(attribution,
     (i1, l1, c1), (i2, l2, _) = _one_case(attribution, "1"), _one_case(attribution, "2")
     attribution.backfill([i1, i2], [l1, l2], [c1], ref="REF-A")
     if not has_binding:  # A receipt written before bindings were recorded.
-        row = attribution.read("SELECT finding_id, expected FROM workflow.reconciliation_findings WHERE severity='INFO'")[0]
-        proof = json.loads(row["expected"]) if isinstance(row["expected"], str) else row["expected"]
-        proof.pop("candidate_bindings")
-        attribution.execute("UPDATE workflow.reconciliation_findings SET expected=%s, actual=%s WHERE finding_id=%s",
-                            (json.dumps(proof), json.dumps(proof), str(row["finding_id"])))
+        _as_earlier_version(attribution)
     property_2 = _target("property", "L-2")
     attribution.execute("UPDATE expansion.candidate_sites SET source_listing_id=%s, property_id=%s",
                         (_target("listing", "L-2"), property_2))
@@ -4660,3 +4725,312 @@ def test_cli_resume_persists_the_finding_for_missing_history(tmp_path):
                               "AND status='OPEN'").fetchall() == [("C-1",)]
     connection.close()
     assert run("verify").returncode == 1
+
+
+# ---------------------------------------------------------------------------
+# Known competitors, lost originals, earlier receipts and unreadable evidence
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("order", ["this_partition_first", "other_partition_first", "one_batch"])
+@pytest.mark.parametrize("partition", ["source", "month"])
+def test_two_known_explicit_owners_block_in_every_partition_order(attribution, partition, order):
+    here = _shared_url_intake("I-here", "SRC-591", url="https://591.com.tw/here.html", target_listing_id="L1")
+    other = _shared_url_intake("I-other", "SRC-BROKER" if partition == "source" else "SRC-591",
+                               url="https://591.com.tw/other.html", target_listing_id="L1")
+    if partition == "month":
+        other = _dated(other, "2026-08")
+    export = ([here, other], [_shared_url_listing("L1", "SRC-591", "prov-L1")], [{"id": "C1", "listingId": "L1"}])
+    mine, theirs = (({"source_id": "SRC-591"}, {"source_id": "SRC-BROKER"}) if partition == "source"
+                    else ({"month": "2026-07"}, {"month": "2026-08"}))
+    for selectors in {"this_partition_first": (mine, theirs), "other_partition_first": (theirs, mine), "one_batch": ({},)}[order]:
+        attribution.backfill(*export, **selectors)
+        assert set(attribution.written().values()) == {0}
+        _assert_conserved(attribution.proof(**selectors))
+    selectors = {} if order == "one_batch" else mine
+    resumed = attribution.backfill([], [], export[2], resume=True, **selectors)
+    assert (resumed["candidates_mapped_records"], resumed["candidates_quarantined"]) == (0, 1)
+    assert attribution.bound() == {} and attribution.blocking("C1")
+    assert attribution.shadow()["shadow_comparison_success"] is False
+
+
+@pytest.mark.parametrize("partition", ["source", "month"])
+def test_known_unmigrated_owner_keeps_blocking_when_only_the_candidate_is_resent(attribution, partition):
+    explicit, by_url, listing, candidate = _competing_case()
+    by_url, listing = _dated(by_url, "2026-08"), {**listing, "submittedAt": "2026-08-14T06:10:00Z"}
+    mine, theirs = (({"source_id": "SRC-591"}, {"source_id": "SRC-BROKER"}) if partition == "source"
+                    else ({"month": "2026-08"}, {"month": "2026-07"}))
+    # The batch that knew about the owner did not even carry the Candidate.
+    attribution.backfill([explicit, by_url], [listing], [], **mine)
+    for _ in range(2):
+        counts = attribution.backfill([], [], [candidate], resume=True, **mine)
+        assert (counts["candidates_mapped_records"], counts["candidates_quarantined"]) == (0, 1)
+        assert set(attribution.written().values()) == {0}
+    assert "I-explicit" not in json.dumps(attribution.proof(**mine))  # Claims carry no source record.
+    attribution.backfill([explicit], [], [], **theirs)
+    attribution.backfill([], [], [candidate], resume=True, **mine)
+    assert attribution.bound() == {_target("candidate", "C1"): _target("intake", "I-explicit")}
+
+
+@pytest.mark.parametrize("earlier", [False, True])
+@pytest.mark.parametrize("loss", ["transition_deleted", "transition_retargeted", "intake_deleted"])
+def test_lost_original_owner_is_never_replaced_by_a_shared_url(attribution, loss, earlier):
+    explicit, by_url, listing, candidate = _competing_case()
+    attribution.backfill([explicit], [], [], source_id="SRC-BROKER")
+    if earlier:
+        _as_earlier_version(attribution)
+    if loss == "transition_retargeted":
+        row = attribution.read("SELECT reason_text FROM intake.intake_stage_transitions")[0]
+        attribution.execute("UPDATE intake.intake_stage_transitions SET reason_text=%s", (
+            row["reason_text"].replace(_target("listing", "L1"), _target("listing", "L-other")).replace(
+                '"stage": "READY"', '"stage":"READY"'),))
+    else:
+        attribution.execute("DELETE FROM intake.intake_stage_transitions")
+        if loss == "intake_deleted":
+            attribution.execute("DELETE FROM identity.match_cases")
+            attribution.execute("DELETE FROM intake.source_snapshots")
+            attribution.execute("DELETE FROM intake.intakes")
+
+    counts = attribution.backfill([by_url], [listing], [candidate], source_id="SRC-591")
+    assert (counts["candidates_mapped_records"], counts["candidates_quarantined"]) == (0, 1)
+    assert set(attribution.written().values()) == {0}
+    finding = attribution.blocking("C1")[0]
+    assert _target("intake", "I-explicit") in {item["record"] for item in finding["actual"]["evidence"]}
+    _assert_conserved(attribution.proof(source_id="SRC-591"))
+    assert attribution.shadow()["shadow_comparison_success"] is False
+
+
+@pytest.mark.parametrize("earlier", [False, True])
+@pytest.mark.parametrize("selector", ["SRC-591", "SRC-BROKER", None])
+def test_resent_candidate_cannot_leave_its_partition_by_naming_another_listing(attribution, selector, earlier):
+    intake, listing, candidate = _one_case(attribution)
+    attribution.backfill([intake], [listing], [candidate], source_id="SRC-591")
+    attribution.backfill([], [_shared_url_listing("L-2", "SRC-BROKER", "prov-2", url="https://broker.example.com/2.html")],
+                         [], source_id="SRC-BROKER")
+    if earlier:
+        _as_earlier_version(attribution)
+    before, bound = attribution.written(), attribution.bound()
+    counts = attribution.backfill([], [], [{**candidate, "listingId": "L-2"}], source_id=selector, resume=True)
+    assert (counts["candidates_mapped_records"], counts["candidates_quarantined"], counts["candidates_excluded"]) == (0, 1, 0)
+    assert attribution.written() == before and attribution.bound() == bound
+    finding = attribution.blocking("C-1")[0]
+    assert finding["actual"]["recorded_listing_id"] == _target("listing", "L-1")
+    assert finding["actual"]["submitted_listing_id"] == _target("listing", "L-2")
+    assert _rows(attribution.proof(source_id="SRC-591"), "candidates") == (
+        (1, 0, 1, 0) if selector == "SRC-591" else (1, 1, 0, 0))
+    assert attribution.shadow()["shadow_comparison_success"] is False
+
+
+def test_resent_intake_cannot_leave_its_partition_by_changing_source(attribution):
+    intake, listing, candidate = _one_case(attribution)
+    attribution.backfill([intake], [listing], [candidate], source_id="SRC-591")
+    counts = attribution.backfill([{**intake, "sourceId": "SRC-BROKER"}], [], [], source_id="SRC-591", resume=True)
+    assert (counts["intakes_quarantined"], counts["intakes_excluded"]) == (1, 0)
+    assert attribution.blocking("I-1")[0]["actual"]["issues"] == ["submitted_source_differs"]
+
+
+def test_one_batch_naming_two_listings_for_a_candidate_maps_neither(attribution):
+    (i1, l1, c1), (i2, l2, c2) = _one_case(attribution, "1"), _one_case(attribution, "2")
+    counts = attribution.backfill([i1, i2], [l1, l2], [c1, {**c1, "listingId": "L-2"}, c2])
+    assert (counts["candidates_received"], counts["candidates_mapped_records"], counts["candidates_quarantined"]) == (3, 1, 2)
+    assert set(attribution.bound()) == {_target("candidate", "C-2")}
+
+
+@pytest.mark.parametrize("earlier", [False, True])
+@pytest.mark.parametrize("record", ["intakes", "listings", "candidates"])
+def test_migrated_record_cannot_be_mapped_again_in_another_month(attribution, record, earlier):
+    intake, listing, candidate = _one_case(attribution)
+    attribution.backfill([intake], [listing], [candidate], month="2026-07")
+    if earlier:
+        _as_earlier_version(attribution)
+    moved = {"intakes": ([_dated(intake, "2026-08")], [], []),
+             "listings": ([], [{**listing, "submittedAt": "2026-08-14T06:10:00Z"}], []),
+             "candidates": ([], [], [{**candidate, "submittedAt": "2026-08-14T06:10:00Z"}])}[record]
+    counts = attribution.backfill(*moved, month="2026-08", resume=True)
+    assert (counts[f"{record}_mapped_records"], counts[f"{record}_quarantined"]) == (0, 1)
+    assert attribution.proof(month="2026-07")[f"{record}_received"] == attribution.proof(month="2026-07")[record] == 1
+    assert _rows(attribution.proof(month="2026-08"), record) == (1, 0, 1, 0)
+    _assert_conserved(attribution.proof(month="2026-08"))
+
+
+def test_shadow_rejects_one_record_already_counted_in_two_months(attribution):
+    from product_ops.migrations.assisted_listing_intake.migrate import (
+        _disposition_counts,
+        _receipt_sha256,
+    )
+
+    intake, listing, candidate = _one_case(attribution)
+    attribution.backfill([intake], [listing], [candidate], month="2026-07")
+    attribution.backfill([], [], [], month="2026-08")
+    finding_id, receipt = next(item for item in attribution.receipts().items() if item[1]["month"] == "2026-08")
+    receipt["dispositions"]["candidates"] = {_target("candidate", "C-1"): ["mapped"]}
+    receipt.update(_disposition_counts("candidates", receipt["dispositions"]["candidates"]))
+    attribution.save_receipt(finding_id, {**receipt, "receipt_sha256": _receipt_sha256(receipt)})
+    assert attribution.shadow()["shadow_comparison_success"] is False
+    assert attribution.blocking(_target("candidate", "C-1"))[0]["actual"]["months"] == ["2026-07", "2026-08"]
+
+
+@pytest.mark.parametrize("selectors", [{}, {"source_id": "SRC-591"}, {"month": "2026-07"}])
+@pytest.mark.parametrize("resent", ["candidate", "intake", "everything", "everything_twice"])
+def test_earlier_receipt_keeps_its_identities_and_totals(attribution, resent, selectors):
+    (i1, l1, c1), (i2, l2, c2) = _one_case(attribution, "1"), _one_case(attribution, "2")
+    attribution.backfill([i1, i2], [l1, l2], [c1, c2], **selectors)
+    _as_earlier_version(attribution)
+    assert attribution.shadow()["shadow_comparison_success"] is True
+    batch = {"candidate": ([], [], [c1]), "intake": ([i1], [], [])}.get(resent, ([i1, i2], [l1, l2], [c1, c2]))
+    for _ in range(2 if resent == "everything_twice" else 1):
+        attribution.backfill(*batch, resume=True, **selectors)
+    proof = attribution.proof(**selectors)
+    for kind, letter in (("intake", "I"), ("listing", "L"), ("candidate", "C")):
+        assert _rows(proof, f"{kind}s") == (2, 2, 0, 0)
+        assert proof[f"{kind}_ids"] == sorted(_target(kind, f"{letter}-{n}") for n in (1, 2))
+    shadow = attribution.shadow()
+    assert shadow["shadow_comparison_success"] is True and shadow["blocking_findings"] == 0
+
+
+def test_earlier_partial_resume_totals_are_restored_from_the_manifest(attribution):
+    """The earlier version overwrote the whole partition's totals with the last partial run."""
+    (i1, l1, c1), (i2, l2, c2) = _one_case(attribution, "1"), _one_case(attribution, "2")
+    attribution.backfill([i1, i2], [l1, l2], [c1, c2])
+    _as_earlier_version(attribution)
+    (finding_id, receipt), = attribution.receipts().items()
+    for kind, kept in (("intakes", []), ("listings", []), ("candidates", [_target("candidate", "C-1")])):
+        receipt.update({kind: len(kept), f"{kind}_received": len(kept),
+                        f"{kind}_sha256": hashlib.sha256(",".join(kept).encode()).hexdigest()})
+        if kind != "intakes":
+            receipt.update({f"{kind[:-1]}_ids": kept, f"{kind}_mapped_records": len(kept)})
+    attribution.save_receipt(finding_id, receipt)
+    attribution.backfill([], [], [c2], resume=True)
+    assert [_rows(attribution.proof(), kind) for kind in ("intakes", "listings", "candidates")] == [(2, 2, 0, 0)] * 3
+    assert attribution.shadow()["shadow_comparison_success"] is True
+
+
+@pytest.mark.parametrize("case", ["excluded_full", "excluded_partial", "refused_full", "refused_partial", "count", "digest"])
+def test_earlier_dispositions_without_identity_are_reported_not_guessed(attribution, case):
+    intake, listing, candidate = _one_case(attribution)
+    extra = (_shared_url_intake("I-broker", "SRC-BROKER", url="https://broker.example.com/x.html") if "excluded" in case
+             else {**_shared_url_intake("I-bad", "SRC-591", url="https://591.com.tw/bad.html"), "stage": "NOT_A_STAGE"})
+    intakes = [intake] if case in {"count", "digest"} else [intake, extra]
+    attribution.backfill(intakes, [listing], [candidate], source_id="SRC-591")
+    _as_earlier_version(attribution)
+    if case in {"count", "digest"}:
+        (finding_id, receipt), = attribution.receipts().items()
+        receipt.update({"intakes": 2, "intakes_received": 2} if case == "count" else {"intakes_sha256": "0" * 64})
+        attribution.save_receipt(finding_id, receipt)
+    batch = (intakes, [listing], [candidate]) if case.endswith("full") else ([], [], [candidate])
+    attribution.backfill(*batch, source_id="SRC-591", resume=True)
+    proof = attribution.proof(source_id="SRC-591")
+    _assert_conserved(proof)
+    assert _rows(proof, "intakes") == {"excluded": (2, 1, 0, 1), "refused": (2, 1, 1, 0)}.get(case.split("_")[0], (1, 1, 0, 0))
+    anonymous = [f for f in attribution.blocking() if f["source_id"].startswith("intakes-")]
+    # The findings name the refused record; nothing names an excluded one unless it is resent.
+    assert bool(anonymous) is (case in {"excluded_partial", "count", "digest"})
+    assert ("unattributed" in proof["dispositions"]["intakes"]) is (case == "excluded_partial")
+
+
+def test_earlier_original_without_a_recorded_target_needs_the_original_again(attribution):
+    explicit, by_url, listing, candidate = _competing_case()
+    attribution.backfill([explicit], [], [], source_id="SRC-BROKER")
+    _as_earlier_version(attribution)
+    counts = attribution.backfill([by_url], [listing], [candidate], source_id="SRC-591")
+    assert counts["candidates_mapped_records"] == 0 and set(attribution.written().values()) == {0}
+    assert attribution.blocking("C1")[0]["actual"]["resolution_basis"] == "original_lineage"
+    attribution.backfill([explicit, by_url], [listing], [candidate], source_id="SRC-591", resume=True)
+    assert attribution.bound() == {_target("candidate", "C1"): _target("intake", "I-explicit")}
+
+
+@pytest.mark.parametrize("case", ["listing_source", "listing_url", "match_case_revision", "match_case_missing",
+                                  "intake_source", "promotion_intake", "audit_missing"])
+def test_earlier_receipt_still_rejects_each_changed_original_fact(attribution, case):
+    (i1, l1, c1), (i2, l2, c2) = _one_case(attribution, "1"), _one_case(attribution, "2")
+    attribution.backfill([i1, i2], [l1, l2], [c1, c2])
+    _as_earlier_version(attribution)
+    _tamper(attribution, case)
+    assert attribution.shadow()["shadow_comparison_success"] is False
+    counts = attribution.backfill([], [], [c1, c2], resume=True)
+    assert (counts["candidates_mapped_records"], counts["candidates_quarantined"]) == (1, 1)
+    assert len(attribution.blocking("C-1")) == 1 and attribution.blocking("C-2") == []
+
+
+def _damage(receipt, case):
+    ledger = receipt["dispositions"]
+    if case == "ledger_kind_missing":
+        ledger.pop("candidates")
+    elif case == "ledger_kind_null":
+        ledger["candidates"] = None
+    elif case == "ledger_kind_array":
+        ledger["candidates"] = []
+    elif case == "ledger_entry_type":
+        ledger["candidates"] = {key: "mapped" for key in ledger["candidates"]}
+    elif case == "ledger_missing":
+        receipt.pop("dispositions")
+    elif case == "ledger_null":
+        receipt["dispositions"] = None
+    elif case == "binding_type":
+        receipt["candidate_bindings"] = {key: [] for key in receipt["candidate_bindings"]}
+    elif case == "claim_changed":
+        for claim in receipt["intake_claims"].values():
+            claim["explicit_target"] = None
+    elif case == "manifest_array":
+        receipt["mapping_manifest"] = []
+
+
+@pytest.mark.parametrize("case", ["ledger_kind_missing", "ledger_kind_null", "ledger_kind_array", "ledger_entry_type",
+                                  "ledger_missing", "ledger_null", "binding_type", "claim_changed", "manifest_array"])
+def test_cli_persists_a_finding_for_an_unreadable_receipt(attribution, tmp_path, case):
+    intake, listing, candidate = _one_case(attribution)
+    attribution.backfill([intake], [listing], [candidate])
+    (finding_id, receipt), = attribution.receipts().items()
+    _damage(receipt, case)
+    attribution.save_receipt(finding_id, receipt)
+    before, damaged = attribution.written(), attribution.receipts()
+
+    verified = attribution.cli("verify")
+    assert verified.returncode == 1 and "Traceback" not in verified.stderr
+    assert json.loads(verified.stdout)["shadow_comparison_success"] is False
+    findings = attribution.blocking()
+    assert len(findings) == 1 and findings[0]["source_id"].startswith("evidence-PROOF-")
+    assert findings[0]["actual"]["reason"].startswith("MIGRATION_")
+    if case != "manifest_array":  # Every record the receipt still identifies stays readable.
+        assert _target("candidate", "C-1") in json.dumps(findings[0]["actual"]["identified"]["candidates"])
+        assert _target("intake", "I-1") in json.dumps(findings[0]["actual"]["identified"]["intakes"])
+
+    payload = tmp_path / "resume.json"
+    payload.write_text(json.dumps({"legacy_candidates": [candidate, {"id": "C-new", "listingId": "L-1"}]}), encoding="utf-8")
+    assert attribution.cli("backfill", "--resume", "--input-file", str(payload)).returncode != 0
+    assert len(attribution.blocking()) == 2
+    assert attribution.written() == before and attribution.receipts() == damaged
+
+
+@pytest.mark.parametrize("value", [["NEW"], {"outcome": "NEW"}, 7])
+def test_cli_reports_a_first_transition_with_a_malformed_outcome(attribution, tmp_path, value):
+    intake, listing, candidate = _one_case(attribution)
+    attribution.backfill([intake], [listing], [candidate])
+    reason = json.loads(attribution.read("SELECT reason_text FROM intake.intake_stage_transitions")[0]["reason_text"])
+    reason["source_history"]["matchOutcome"] = value
+    attribution.execute("UPDATE intake.intake_stage_transitions SET reason_text=%s", (json.dumps(reason),))
+
+    verified = attribution.cli("verify")
+    assert verified.returncode == 1 and json.loads(verified.stdout)["shadow_comparison_success"] is False
+    named = attribution.blocking(_target("intake", "I-1")) + attribution.blocking(_target("candidate", "C-1"))
+    assert len(named) == 2
+    payload = tmp_path / "resume.json"
+    payload.write_text(json.dumps({"legacy_candidates": [candidate]}), encoding="utf-8")
+    resumed = attribution.cli("backfill", "--resume", "--input-file", str(payload))
+    assert json.loads(resumed.stdout)["counts"]["candidates_quarantined"] == 1
+    assert len(attribution.blocking("C-1")) == 1
+    assert _rows(attribution.proof(), "candidates") == (1, 0, 1, 0)
+    assert attribution.cli("verify").returncode == 1
+
+
+@pytest.mark.parametrize("ref", ["ODP-INTAKE-MIGRATION-001", "REF-B"])
+def test_unreadable_receipt_of_any_reference_stops_the_shadow(attribution, ref):
+    intake, listing, candidate = _one_case(attribution)
+    attribution.backfill([intake], [listing], [candidate])
+    attribution.backfill([intake], [listing], [candidate], ref="REF-B", resume=True)
+    finding_id, receipt = next(item for item in attribution.receipts().items()
+                               if item[1]["mapping_manifest"]["migration_id"] == "ODP-INTAKE-MIGRATION-001")
+    receipt["dispositions"] = None
+    attribution.save_receipt(finding_id, receipt)
+    assert attribution.shadow(ref)["shadow_comparison_success"] is False
+    assert len(attribution.blocking()) == 1
