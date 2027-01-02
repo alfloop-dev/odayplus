@@ -204,16 +204,29 @@ def _is_known_lease_state(value: Any) -> bool:
     return isinstance(value, str) and value in LEASE_STATES
 
 
-def _schema_fields(config: Any) -> tuple[str, str]:
-    schema = config.get("schema") if isinstance(config, dict) else None
-    if not isinstance(schema, dict):
+def _validated_schema_fields(config: Any) -> tuple[str, str] | None:
+    if not isinstance(config, dict):
+        return None
+    schema = config.get("schema")
+    if schema is None:
         return "tasks", "id"
+    if not isinstance(schema, dict):
+        return None
     tasks_path = schema.get("tasks_path", "tasks")
     task_id_field = schema.get("task_id_field", "id")
-    return (
-        tasks_path if isinstance(tasks_path, str) and tasks_path else "tasks",
-        task_id_field if isinstance(task_id_field, str) and task_id_field else "id",
-    )
+    if (
+        not isinstance(tasks_path, str)
+        or not tasks_path.strip()
+        or not isinstance(task_id_field, str)
+        or not task_id_field.strip()
+    ):
+        return None
+    return tasks_path, task_id_field
+
+
+def _schema_fields(config: Any) -> tuple[str, str]:
+    validated = _validated_schema_fields(config)
+    return validated if validated is not None else ("tasks", "id")
 # The only durable-record fields a native CAS transition may change.
 _TRANSITION_DATA_FIELDS = ("consumed_at", "consumed_by", "revoked_at", "revoked_reason")
 _APPROVAL_FIELDS = ("request_fingerprint", "approval_id", "approval_nonce_digest")
@@ -480,15 +493,22 @@ def load_trusted_issuer_config(
         canonical_root,
     )
     expected_status = (canonical_root / "ai-status.json").resolve()
-    if config_path(config, "status_file", str(expected_status)).resolve() != expected_status:
+    expected_activity = (canonical_root / "ai-activity-log.jsonl").resolve()
+    try:
+        resolved_status = config_path(config, "status_file", str(expected_status)).resolve()
+        resolved_activity = config_path(config, "activity_log", str(expected_activity)).resolve()
+    except (KeyError, OSError, ValueError, TypeError, AttributeError) as exc:
+        raise ConfigError(f"configured paths.status_file/activity_log is invalid: {exc}") from exc
+    if resolved_status != expected_status:
         raise ConfigError(
             f"configured paths.status_file diverges from canonical status root {expected_status}"
         )
-    expected_activity = (canonical_root / "ai-activity-log.jsonl").resolve()
-    if config_path(config, "activity_log", str(expected_activity)).resolve() != expected_activity:
+    if resolved_activity != expected_activity:
         raise ConfigError(
             f"configured paths.activity_log diverges from canonical status root {expected_activity}"
         )
+    if _validated_schema_fields(config) is None:
+        raise ConfigError("configured schema.tasks_path/task_id_field is invalid")
     paths = config.setdefault("paths", {})
     if isinstance(paths, dict):
         paths.setdefault("status_file", str(expected_status))
@@ -604,13 +624,16 @@ def _effective_config_errors(
 ) -> list[str]:
     """Verify the loaded config still matches canonical config.json + config.local.json."""
     try:
-        board_root = config_path(config, "status_file").parent.resolve()
-        disk_config = load_trusted_issuer_config(board_root, env={})
+        disk_config = load_trusted_issuer_config()
         if config_path(config, "status_file").resolve() != config_path(disk_config, "status_file").resolve():
             return [_ISSUER_CONFIG_DRIFT]
         if config_path(config, "activity_log").resolve() != config_path(disk_config, "activity_log").resolve():
             return [_ISSUER_CONFIG_DRIFT]
-    except (ConfigError, KeyError, OSError, ValueError):
+    except (ConfigError, KeyError, OSError, ValueError, TypeError, AttributeError):
+        return [_ISSUER_CONFIG_DRIFT]
+    loaded_schema = _validated_schema_fields(config)
+    disk_schema = _validated_schema_fields(disk_config)
+    if loaded_schema is None or disk_schema is None or loaded_schema != disk_schema:
         return [_ISSUER_CONFIG_DRIFT]
     disk_issuer, disk_errors = issuer_settings(disk_config)
     current_issuer = loaded_issuer
@@ -1900,8 +1923,22 @@ def _commit_result(
                         else:
                             live_task[ISSUANCE_FIELD] = record
                         break
+        # Close the TOCTOU window between _task_issuance_lock and the canonical
+        # writer's ai-status.json.lock: supervisor.write_status_snapshot_if_current
+        # skips revision comparison when expected_revision is None, so sending a
+        # unique sentinel lets it atomically reject this snapshot if ANY normal
+        # writer initialized a revision in the meantime, and overwrite the
+        # sentinel with its own UUID when the board is still unversioned.
+        had_no_revision = status.get(_STATUS_WRITE_REVISION_FIELD) is None
+        if had_no_revision:
+            sentinel = f"unversioned-cas-{uuid.uuid4().hex}"
+            status[_STATUS_WRITE_REVISION_FIELD] = sentinel
+        else:
+            sentinel = None
         if commit_status(config, status):
             return True
+        if had_no_revision and sentinel is not None and status.get(_STATUS_WRITE_REVISION_FIELD) == sentinel:
+            status.pop(_STATUS_WRITE_REVISION_FIELD, None)
         # The Supervisor commit writes the revision-checked snapshot before it runs
         # the status sync, and reports False when only that sync fails. Require our
         # exact commit token to prove THIS write landed, never a same-second receipt
@@ -4026,6 +4063,32 @@ def _classify_approval_leases(
     return result
 
 
+def _should_keep_issuing_on_transient_lookup(
+    errors: list[str],
+    *,
+    task_id: str,
+    request: dict[str, Any],
+    durable_record: dict[str, Any],
+    reconciliation: _LeaseReconciliation,
+) -> bool:
+    """Keep an issuing reservation intact when post-write errors are only transient lookups.
+
+    Confirmed authorization refusals or an observed duplicate original for this
+    same approval must still follow the normal revoke/block path.
+    """
+    if not errors or not set(errors).issubset({_LEASE_LOOKUP_FAILED, _UNKNOWN_LEASE_STATE}):
+        return False
+    own_id = durable_record.get("lease_id")
+    if any(
+        isinstance(row, dict)
+        and row.get("lease_id") != own_id
+        and _has_exact_lease_ownership(row.get("lease"), task_id, request)
+        for row in reconciliation.snapshots
+    ):
+        return False
+    return True
+
+
 def _process_single_release_task(
     config: dict[str, Any],
     *,
@@ -4406,6 +4469,7 @@ def _process_single_release_task(
             return changed, None, _sanitize_errors(post_errors)
 
         lease = None
+        readback_mismatch = False
         before_write_unwritten_ids: list[str] = []
         before_write_refusal_errors: list[str] = []
         refusal_context["issuance_not_attempted"] = False
@@ -4467,16 +4531,20 @@ def _process_single_release_task(
             # and cleanup CAS. A same-id A' cannot become our baseline.
             latest = state_store.get(lease["lease_id"])
             if not _is_unused_record(durable_record) or not json_values_equal(latest, durable_record):
+                readback_mismatch = True
                 raise LeaseError("durable record does not hold the issued lease")
         except Exception as exc:
             # The native issuer/build validation contract raises this
-            # type BEFORE record_issued. All other failures, including
-            # a lost persistence acknowledgement, remain unknown. A
-            # readback failure after a returned lease is never no-write.
+            # type BEFORE record_issued. A lost persistence acknowledgement
+            # or transient readback error after a durable write cannot exclude
+            # the original lease, so keep the checkpointed issuing reservation
+            # intact for recovery instead of terminating the approval as blocked.
             not_attempted = lease is None and isinstance(exc, LeaseIssuanceError)
             refusal_context["issuance_not_attempted"] = not_attempted
             del private_key
             write_errors = (before_write_refusal_errors or exc.errors) if not_attempted else ["lease issuance or durable GCS CAS failed"]
+            if not not_attempted and not readback_mismatch:
+                return changed, None, _sanitize_errors(write_errors)
             changed = _record_blocked(
                 config,
                 status,
@@ -4529,6 +4597,14 @@ def _process_single_release_task(
     status, task, request, final_ref_sha, final_errors, registry, manifest, cleanup_records, reconciled_ids, reconciliation = admission
     known_lease_ids.extend(reconciled_ids)
     if final_errors:
+        if _should_keep_issuing_on_transient_lookup(
+            final_errors,
+            task_id=task_id,
+            request=request,
+            durable_record=durable_record,
+            reconciliation=reconciliation,
+        ):
+            return changed, None, _sanitize_errors(final_errors)
         for cleanup_record in cleanup_records:
             _revoke_unused_lease(state_store, cleanup_record, reason="preconditions revoked or invalid before status receipt commit")
         changed = _record_blocked(
@@ -4588,6 +4664,14 @@ def _process_single_release_task(
         status, task, request, retry_ref_sha, retry_errors, registry, manifest, cleanup_records, reconciled_ids, reconciliation = retry_admission
         known_lease_ids.extend(reconciled_ids)
         if retry_errors:
+            if _should_keep_issuing_on_transient_lookup(
+                retry_errors,
+                task_id=task_id,
+                request=request,
+                durable_record=durable_record,
+                reconciliation=reconciliation,
+            ):
+                return changed, None, _sanitize_errors(retry_errors)
             for cleanup_record in cleanup_records:
                 _revoke_unused_lease(state_store, cleanup_record, reason="approval changed after receipt CAS rejection")
             changed = _record_blocked(
