@@ -63,7 +63,6 @@ from release_lease import (
 
 from delivery_toolchain.release.check_runtime_admission import (
     check_candidate_ancestry,
-    without_git_replace_objects,
 )
 from delivery_toolchain.release.release_lease import (
     DEFAULT_ACTION,
@@ -169,9 +168,11 @@ _ENVIRONMENT_NOT_MAPPED = "release target environment has no trusted issuer mapp
 _ISSUER_SETTINGS_CHANGED = "release issuer settings do not match the interrupted issuance"
 _DISPATCH_REF_MOVED = "dispatch ref moved after the release receipt was written"
 _ISSUER_NOT_ENABLED = "the trusted configuration does not enable a release lease issuer"
+_ISSUER_CONFIG_DRIFT = "trusted release lease issuer configuration drifted or is unavailable"
 _HISTORY_STORE_UNTRUSTED = "release history names a lease store the trusted settings do not assign to this environment"
 _RETIRED_LEASE_CONSUMED = "a retired lease store of this environment holds a consumed lease of this task"
 _CROSS_ENVIRONMENT_LEASE = "a durable lease of this task was signed for another environment"
+_STATUS_WRITE_REVISION_FIELD = "_status_write_revision"
 _RECONCILIATION_DIAGNOSTICS = frozenset({
     _VERIFICATION_MATERIAL_UNAVAILABLE,
     _HISTORICAL_SIGNATURE_UNVERIFIABLE,
@@ -187,6 +188,7 @@ _RECONCILIATION_DIAGNOSTICS = frozenset({
     _AUTHORIZATION_CHANGED,
     _ENVIRONMENT_NOT_MAPPED,
     _ISSUER_SETTINGS_CHANGED,
+    _ISSUER_CONFIG_DRIFT,
     _DISPATCH_REF_MOVED,
     _HISTORY_STORE_UNTRUSTED,
     _RETIRED_LEASE_CONSUMED,
@@ -551,6 +553,82 @@ def issuer_settings(config: dict[str, Any]) -> tuple[dict[str, Any] | None, list
         "ttl_seconds": ttl_seconds,
         **selected,
     }, []
+
+
+def _normalized_store_key(uri: Any) -> str | None:
+    parsed = _parse_valid_state_uri(uri)
+    if parsed is None:
+        return None
+    bucket, prefix = parsed
+    return f"gs://{bucket}/{prefix}"
+
+
+def _normalized_issuer_identity(issuer: dict[str, Any]) -> dict[str, Any]:
+    """Build a canonical comparable representation of effective issuer settings."""
+    identity: dict[str, Any] = {
+        "secret_reference": issuer.get("secret_reference"),
+        "github_repository": issuer.get("github_repository"),
+        "workflow": issuer.get("workflow"),
+        "ttl_seconds": issuer.get("ttl_seconds"),
+    }
+    if "environments" in issuer and isinstance(issuer["environments"], dict):
+        identity["environments"] = {
+            env_name: {
+                "state_uri": _normalized_store_key(entry.get("state_uri")),
+                "dispatch_ref": entry.get("dispatch_ref"),
+            }
+            for env_name, entry in sorted(issuer["environments"].items())
+            if isinstance(entry, dict)
+        }
+    else:
+        identity["state_uri"] = _normalized_store_key(issuer.get("state_uri"))
+        identity["dispatch_ref"] = issuer.get("dispatch_ref")
+    retired_raw = issuer.get("retired_state_uris")
+    if isinstance(retired_raw, dict):
+        identity["retired_state_uris"] = {
+            env_name: sorted({
+                key
+                for uri in uris
+                if (key := _normalized_store_key(uri)) is not None
+            })
+            for env_name, uris in sorted(retired_raw.items())
+            if isinstance(uris, list)
+        }
+    return identity
+
+
+def _effective_config_errors(
+    config: dict[str, Any],
+    *,
+    loaded_issuer: dict[str, Any] | None = None,
+) -> list[str]:
+    """Verify the loaded config still matches canonical config.json + config.local.json."""
+    try:
+        board_root = config_path(config, "status_file").parent.resolve()
+        disk_config = load_trusted_issuer_config(board_root, env={})
+        if config_path(config, "status_file").resolve() != config_path(disk_config, "status_file").resolve():
+            return [_ISSUER_CONFIG_DRIFT]
+        if config_path(config, "activity_log").resolve() != config_path(disk_config, "activity_log").resolve():
+            return [_ISSUER_CONFIG_DRIFT]
+    except (ConfigError, KeyError, OSError, ValueError):
+        return [_ISSUER_CONFIG_DRIFT]
+    disk_issuer, disk_errors = issuer_settings(disk_config)
+    current_issuer = loaded_issuer
+    if current_issuer is None:
+        current_issuer, current_errors = issuer_settings(config)
+        if current_errors:
+            return [_ISSUER_CONFIG_DRIFT]
+    if (
+        disk_errors
+        or disk_issuer is None
+        or current_issuer is None
+        or not json_values_equal(
+            _normalized_issuer_identity(current_issuer),
+            _normalized_issuer_identity(disk_issuer),
+        )
+    ):
+        return [_ISSUER_CONFIG_DRIFT]
+    return []
 
 
 def load_private_key_from_secret_reference(secret_reference: str):
@@ -1511,6 +1589,7 @@ def _checkpoint_before_write(
     seen_lease_ids: list[str] | None = None,
     receipt_ref_sha: str | None = None,
     state_store_factory: Callable[..., LeaseStateStore] | None = None,
+    loaded_issuer: dict[str, Any] | None = None,
 ) -> bool:
     """Commit the owned-original checkpoint and run the single shared admission check.
 
@@ -1589,6 +1668,7 @@ def _checkpoint_before_write(
         seen_originals=seen_originals,
         receipt_ref_sha=receipt_ref_sha,
         state_store_factory=state_store_factory,
+        loaded_issuer=loaded_issuer,
     )
     if admission is None:
         if refusal_errors is not None:
@@ -1616,7 +1696,11 @@ def _checkpoint_before_write(
     ):
         if expected is not None and not json_values_equal(lease.get(field), expected):
             reasons.append(f"lease.{field} does not match the reserved source")
-    sig_errors = signature_errors(lease, public_key=public_key) if public_key is not None else []
+    sig_errors = (
+        signature_errors(lease, public_key=public_key)
+        if public_key is not None
+        else [_VERIFICATION_MATERIAL_UNAVAILABLE]
+    )
     if sig_errors:
         reasons.extend(sig_errors)
     window_errors = _lease_window_errors(lease, current_time())
@@ -1628,8 +1712,6 @@ def _checkpoint_before_write(
             refusal_errors.extend(_sanitize_errors(reasons))
         return False
 
-    if unwritten_lease_ids is not None:
-        unwritten_lease_ids.clear()
     return True
 
 
@@ -1752,6 +1834,17 @@ def _write_activity(
     )
 
 
+def _status_revision(doc: Any) -> Any:
+    if not isinstance(doc, dict):
+        return None
+    revision = doc.get(_STATUS_WRITE_REVISION_FIELD)
+    if revision is None:
+        return None
+    if isinstance(revision, str) and not revision.strip():
+        return None
+    return revision
+
+
 def _commit_result(
     config: dict[str, Any],
     status: dict[str, Any],
@@ -1766,50 +1859,60 @@ def _commit_result(
     tasks_path, task_id_field = _schema_fields(config)
     target_id = str(task.get(task_id_field, task.get("id")) or "").strip()
 
-    commit_id = uuid.uuid4().hex
-    record[_COMMIT_ID_FIELD] = commit_id
-    if expected_issuance is not None:
-        # The callback may have refreshed the snapshot and its CAS revision.
-        # That revision does not grant this old result ownership of a newer
-        # issuance, even when it belongs to the same request fingerprint.
-        live_task = _task_index(status, target_id, config=config)
-        if (
-            not isinstance(live_task, dict)
-            or not json_values_equal(live_task.get(ISSUANCE_FIELD), expected_issuance)
-            or not json_values_equal(live_task.get(REQUEST_FIELD), expected_request)
-            or (expected_history is not None and not json_values_equal(live_task.get(ISSUANCE_HISTORY_FIELD, []), expected_history))
-        ):
-            return False
-        # Publish only our field on the refreshed task. Concurrent history and
-        # unrelated task updates belong to their writer and must be retained.
-        live_task[ISSUANCE_FIELD] = record
-    else:
-        if not _archive_replaced_issuance(task, record):
-            return False
-        task[ISSUANCE_FIELD] = record
-        if target_id and isinstance(status.get(tasks_path), list):
-            for live_task in status[tasks_path]:
-                if isinstance(live_task, dict) and str(live_task.get(task_id_field, live_task.get("id")) or "").strip() == target_id:
-                    if live_task is not task:
-                        live_task[ISSUANCE_FIELD] = record
-                        if ISSUANCE_HISTORY_FIELD in task:
-                            live_task[ISSUANCE_HISTORY_FIELD] = deepcopy(task[ISSUANCE_HISTORY_FIELD])
-                    else:
-                        live_task[ISSUANCE_FIELD] = record
-                    break
-    if commit_status(config, status):
-        return True
-    # The Supervisor commit writes the revision-checked snapshot before it runs
-    # the status sync, and reports False when only that sync fails. Require our
-    # exact commit token to prove THIS write landed, never a same-second receipt
-    # written by another attempt.
-    landed = _task_index(load_status(config), target_id, config=config)
-    landed_issuance = landed.get(ISSUANCE_FIELD) if isinstance(landed, dict) else None
-    return (
-        isinstance(landed_issuance, dict)
-        and landed_issuance.get(_COMMIT_ID_FIELD) == commit_id
-        and json_values_equal(landed_issuance, record)
-    )
+    with _task_issuance_lock(config):
+        latest = load_status(config)
+        expected_revision = _status_revision(status)
+        actual_revision = _status_revision(latest)
+        if expected_revision is None or actual_revision is None:
+            if expected_revision != actual_revision:
+                return False
+            if not isinstance(latest, dict) or not json_values_equal(latest, status):
+                return False
+
+        commit_id = uuid.uuid4().hex
+        record[_COMMIT_ID_FIELD] = commit_id
+        if expected_issuance is not None:
+            # The callback may have refreshed the snapshot and its CAS revision.
+            # That revision does not grant this old result ownership of a newer
+            # issuance, even when it belongs to the same request fingerprint.
+            live_task = _task_index(status, target_id, config=config)
+            if (
+                not isinstance(live_task, dict)
+                or not json_values_equal(live_task.get(ISSUANCE_FIELD), expected_issuance)
+                or not json_values_equal(live_task.get(REQUEST_FIELD), expected_request)
+                or (expected_history is not None and not json_values_equal(live_task.get(ISSUANCE_HISTORY_FIELD, []), expected_history))
+            ):
+                return False
+            # Publish only our field on the refreshed task. Concurrent history and
+            # unrelated task updates belong to their writer and must be retained.
+            live_task[ISSUANCE_FIELD] = record
+        else:
+            if not _archive_replaced_issuance(task, record):
+                return False
+            task[ISSUANCE_FIELD] = record
+            if target_id and isinstance(status.get(tasks_path), list):
+                for live_task in status[tasks_path]:
+                    if isinstance(live_task, dict) and str(live_task.get(task_id_field, live_task.get("id")) or "").strip() == target_id:
+                        if live_task is not task:
+                            live_task[ISSUANCE_FIELD] = record
+                            if ISSUANCE_HISTORY_FIELD in task:
+                                live_task[ISSUANCE_HISTORY_FIELD] = deepcopy(task[ISSUANCE_HISTORY_FIELD])
+                        else:
+                            live_task[ISSUANCE_FIELD] = record
+                        break
+        if commit_status(config, status):
+            return True
+        # The Supervisor commit writes the revision-checked snapshot before it runs
+        # the status sync, and reports False when only that sync fails. Require our
+        # exact commit token to prove THIS write landed, never a same-second receipt
+        # written by another attempt.
+        landed = _task_index(load_status(config), target_id, config=config)
+        landed_issuance = landed.get(ISSUANCE_FIELD) if isinstance(landed, dict) else None
+        return (
+            isinstance(landed_issuance, dict)
+            and landed_issuance.get(_COMMIT_ID_FIELD) == commit_id
+            and json_values_equal(landed_issuance, record)
+        )
 
 
 def _git_no_replace_env() -> dict[str, str]:
@@ -2157,8 +2260,7 @@ def check_dispatch_ref_errors(
         return ref_sha, [mismatch_error or _DISPATCH_REF_MOVED]
     if not mismatch and candidate_sha != ref_sha:
         _ensure_commit_present(root, repository, ref_sha)
-    with without_git_replace_objects():
-        ancestry_errors = check_candidate_ancestry(candidate_sha, ref_sha, root)
+    ancestry_errors = check_candidate_ancestry(candidate_sha, ref_sha, root)
     if mismatch:
         ancestry_errors = [*ancestry_errors, mismatch_error or _DISPATCH_REF_MOVED]
     return ref_sha, ancestry_errors
@@ -2328,6 +2430,7 @@ def _revalidate_reserved_admission(
     receipt_ref_sha: str | None = None,
     expected_dispatch_ref_sha: str | None = None,
     state_store_factory: Callable[..., LeaseStateStore] | None = None,
+    loaded_issuer: dict[str, Any] | None = None,
 ) -> tuple[
     dict[str, Any],
     dict[str, Any],
@@ -2611,13 +2714,22 @@ def _revalidate_reserved_admission(
     now = current_time()
     if any(_has_lapsed(row["lease"], public_key, now) for row in reconciliation.owned):
         reconciliation.owned_errors.append("an original of this approval has expired")
+    config_drift_errors = _effective_config_errors(config, loaded_issuer=loaded_issuer)
     errors = [
+        *config_drift_errors,
         *request_errors(status, task, request, now=now, confirmed=confirmed),
         *binding_errors,
         *build_errors,
         *input_errors, *ref_errors, *durable_errors,
         *archive_spent, *archive_unknown, *board_spent, *board_unknown, *eligibility_errors,
     ]
+    if (
+        public_key is None
+        and _VERIFICATION_MATERIAL_UNAVAILABLE not in reconciliation.owned_errors
+        and _VERIFICATION_MATERIAL_UNAVAILABLE not in reconciliation.unowned_errors
+        and _VERIFICATION_MATERIAL_UNAVAILABLE not in errors
+    ):
+        errors.append(_VERIFICATION_MATERIAL_UNAVAILABLE)
     if not initial_admission:
         errors.extend([*reconciliation.owned_errors, *reconciliation.unowned_errors, *conflicts])
     if durable_record is not None and _has_lapsed(durable_record["lease"], public_key, now):
@@ -2813,10 +2925,7 @@ def _record_blocked(
 def _resolve_public_key(
     loader: Callable[..., Any] | None,
     settings: dict[str, Any],
-    private_key: Any | None = None,
 ) -> Any | None:
-    if private_key is not None and hasattr(private_key, "public_key"):
-        return private_key.public_key()
     if loader is not None:
         try:
             return loader(settings.get("secret_reference"))
@@ -3579,7 +3688,8 @@ def _unowned_lease_conflict(
 
 
 _ISSUANCE_THREAD_LOCKS_GUARD = threading.Lock()
-_ISSUANCE_THREAD_LOCKS: dict[Path, threading.Lock] = {}
+_ISSUANCE_THREAD_LOCKS: dict[Path, threading.RLock] = {}
+_ISSUANCE_LOCK_DEPTH = threading.local()
 
 
 @contextlib.contextmanager
@@ -3590,19 +3700,47 @@ def _task_issuance_lock(config: dict[str, Any]) -> Iterator[None]:
     acquires internally) so cross-process and cross-thread writers cannot
     deadlock while ensuring a reservation cannot transition to ``blocked``
     between a fresh writer's final pre-write check and its durable create.
+    Re-entrant per thread and lock path so nested ``_commit_result`` calls do
+    not self-deadlock on ``flock``.
     """
     status_path = config_path(config, "status_file").resolve()
     lock_path = status_path.with_name(f"{status_path.stem}.release-issuance.json.lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with _ISSUANCE_THREAD_LOCKS_GUARD:
-        thread_lock = _ISSUANCE_THREAD_LOCKS.setdefault(lock_path, threading.Lock())
+        thread_lock = _ISSUANCE_THREAD_LOCKS.setdefault(lock_path, threading.RLock())
+    depths = getattr(_ISSUANCE_LOCK_DEPTH, "counts", None)
+    if depths is None:
+        depths = {}
+        _ISSUANCE_LOCK_DEPTH.counts = depths
     with thread_lock:
-        with lock_path.open("a+", encoding="utf-8") as handle:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        current_depth = depths.get(lock_path, 0)
+        if current_depth == 0:
+            handle = lock_path.open("a+", encoding="utf-8")
             try:
-                yield
-            finally:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            except Exception:
+                handle.close()
+                raise
+            handles = getattr(_ISSUANCE_LOCK_DEPTH, "handles", None)
+            if handles is None:
+                handles = {}
+                _ISSUANCE_LOCK_DEPTH.handles = handles
+            handles[lock_path] = handle
+        depths[lock_path] = current_depth + 1
+        try:
+            yield
+        finally:
+            remaining = depths[lock_path] - 1
+            if remaining == 0:
+                depths.pop(lock_path, None)
+                handle = _ISSUANCE_LOCK_DEPTH.handles.pop(lock_path, None)
+                if handle is not None:
+                    try:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                    finally:
+                        handle.close()
+            else:
+                depths[lock_path] = remaining
 
 
 @contextlib.contextmanager
@@ -3611,9 +3749,12 @@ def _issuance_write_guard(
     *,
     task_id: str,
     fingerprint: str,
+    row: dict[str, Any],
+    current_time: Callable[[], datetime],
     expected_issuance: dict[str, Any],
     expected_request: dict[str, Any],
     expected_history: list[Any] | None,
+    loaded_issuer: dict[str, Any] | None = None,
     refusal_errors: list[str] | None = None,
 ) -> Iterator[bool]:
     """Hold the canonical issuance lock across the final check and durable create."""
@@ -3630,28 +3771,37 @@ def _issuance_write_guard(
         )
         if reserved is None:
             if refusal_errors is not None:
-                refusal_errors.append(_AUTHORIZATION_CHANGED)
+                latest = load_status(config)
+                live_task = _task_index(latest, task_id, config=config)
+                live_req = live_task.get(REQUEST_FIELD) if isinstance(live_task, dict) else None
+                if isinstance(live_task, dict) and isinstance(live_req, dict) and live_req.get("status") != "approved":
+                    refusal_errors.extend(_sanitize_errors(request_errors(latest, live_task, live_req, now=current_time())))
+                if not refusal_errors:
+                    refusal_errors.append(_AUTHORIZATION_CHANGED)
+            yield False
+            return
+        latest_status, latest_task, latest_request = reserved
+        now = current_time()
+        guard_errors = list(request_errors(latest_status, latest_task, latest_request, now=now))
+        lease = row.get("lease") if isinstance(row, dict) else None
+        if not isinstance(lease, dict):
+            guard_errors.append("lease payload is unavailable")
+        else:
+            guard_errors.extend(_lease_window_errors(lease, now))
+        guard_errors.extend(_effective_config_errors(config, loaded_issuer=loaded_issuer))
+        if guard_errors:
+            if refusal_errors is not None:
+                refusal_errors.extend(_sanitize_errors(guard_errors))
             yield False
             return
         yield True
 
 
-def _reservation_lease_now_present(
-    state_store: LeaseStateStore,
-    reservation: dict[str, Any],
-    *,
-    seen_keys: set[str] | frozenset[str] = frozenset(),
-) -> bool:
-    """Return True if any lease id checkpointed on *reservation* newly appeared.
-
-    Called only while holding ``_task_issuance_lock`` so a concurrent writer that
-    just won the lock and created its durable lease is never mistakenly blocked.
-    Skips IDs already in *seen_keys* (seen during initial admission) and fails
-    closed (returns True) on any lookup error so the reservation stays intact.
-    """
+def _reservation_checkpointed_lease_ids(reservation: dict[str, Any]) -> set[str]:
+    """Return every valid lease id already checkpointed onto *reservation*."""
     receipt = reservation.get("receipt")
     if not isinstance(receipt, dict):
-        return False
+        return set()
     candidate_ids: set[str] = set()
     raw_id = receipt.get("lease_id")
     if isinstance(raw_id, str) and LEASE_ID_PATTERN.fullmatch(raw_id):
@@ -3668,6 +3818,23 @@ def _reservation_lease_now_present(
                 value = row.get("lease_id")
                 if isinstance(value, str) and LEASE_ID_PATTERN.fullmatch(value):
                     candidate_ids.add(value)
+    return candidate_ids
+
+
+def _reservation_lease_now_present(
+    state_store: LeaseStateStore,
+    reservation: dict[str, Any],
+    *,
+    seen_keys: set[str] | frozenset[str] = frozenset(),
+) -> bool:
+    """Return True if any lease id checkpointed on *reservation* newly appeared.
+
+    Called only while holding ``_task_issuance_lock`` so a concurrent writer that
+    just won the lock and created its durable lease is never mistakenly blocked.
+    Skips IDs already in *seen_keys* (seen during initial admission) and fails
+    closed (returns True) on any lookup error so the reservation stays intact.
+    """
+    candidate_ids = _reservation_checkpointed_lease_ids(reservation)
     for lease_id in sorted(candidate_ids - set(seen_keys)):
         try:
             if state_store.get(lease_id) is not None:
@@ -3890,7 +4057,6 @@ def _process_single_release_task(
         return False, None, ["release_lease_request must be an object"]
     fingerprint = request_fingerprint(task_id, request)
     known_lease_ids: list[str] = []
-    lease_public_key = None
     previous = task.get(ISSUANCE_FIELD)
     is_issuing_recovery = (
         isinstance(previous, dict)
@@ -3967,12 +4133,12 @@ def _process_single_release_task(
             ),
             updated_at=timestamp,
         )
-        if not _archive_replaced_issuance(task, reservation):
+        if not _receipt_is_replaceable(task, fingerprint):
             return False, None, [_HISTORICAL_RECORD_CORRUPTED]
-        task[ISSUANCE_FIELD] = deepcopy(reservation)
-        reserved_history = deepcopy(task.get(ISSUANCE_HISTORY_FIELD, []))
         if not _commit_result(config, status, task, reservation, commit_status=commit_status):
             return False, None, [_AUTHORIZATION_CHANGED]
+        committed_task = _task_index(status, task_id, config=config) or task
+        reserved_history = deepcopy(committed_task.get(ISSUANCE_HISTORY_FIELD, []))
         changed = True
         _write_activity(config, "release_lease_issuance_reserved", task_id=task_id, record=reservation)
     else:
@@ -4031,6 +4197,7 @@ def _process_single_release_task(
         seen_originals=known_owned_records, receipt_ref_sha=pinned_ref_sha,
         expected_dispatch_ref_sha=expected_dispatch_ref_sha,
         state_store_factory=store_factory,
+        loaded_issuer=issuer,
         **reservation_context,
     )
     if admission is None:
@@ -4090,10 +4257,10 @@ def _process_single_release_task(
                 if still_reserved is None:
                     return changed, None, [_AUTHORIZATION_CHANGED]
                 status, task, request = still_reserved
-                if (
-                    not unsettled
-                    and state_store is not None
-                    and _reservation_lease_now_present(
+                if _reservation_checkpointed_lease_ids(reservation) and (
+                    unsettled
+                    or state_store is None
+                    or _reservation_lease_now_present(
                         state_store,
                         reservation,
                         seen_keys={
@@ -4103,7 +4270,11 @@ def _process_single_release_task(
                         },
                     )
                 ):
-                    return changed, None, [_AUTHORIZATION_CHANGED]
+                    return (
+                        changed,
+                        None,
+                        _sanitize_errors(refusals) if (unsettled or state_store is None) else [_AUTHORIZATION_CHANGED],
+                    )
             # Uncertainty about another record refuses dispatch, but it is
             # not a reason to revoke this approval's own verified lease.
             for owned_record in cleanup_records:
@@ -4204,6 +4375,7 @@ def _process_single_release_task(
             seen_originals=known_owned_records, receipt_ref_sha=pinned_ref_sha,
             expected_dispatch_ref_sha=expected_dispatch_ref_sha,
             state_store_factory=store_factory,
+            loaded_issuer=issuer,
             **reservation_context,
         )
         if admission is None:
@@ -4248,12 +4420,16 @@ def _process_single_release_task(
                     seen_originals=originals, seen_lease_ids=ids,
                     receipt_ref_sha=pinned,
                     state_store_factory=store_factory,
+                    loaded_issuer=issuer,
                     **context,
                 ),
-                write_guard=lambda _row, tid=task_id, fp=fingerprint, context=reservation_context, rerrors=before_write_refusal_errors: _issuance_write_guard(
+                write_guard=lambda row, tid=task_id, fp=fingerprint, context=reservation_context, rerrors=before_write_refusal_errors, loaded=issuer: _issuance_write_guard(
                     config,
                     task_id=tid,
                     fingerprint=fp,
+                    row=row,
+                    current_time=current_time,
+                    loaded_issuer=loaded,
                     refusal_errors=rerrors,
                     **context,
                 ),
@@ -4283,7 +4459,6 @@ def _process_single_release_task(
                 ),
             )
             lease = durable_record["lease"]
-            lease_public_key = private_key.public_key()
             known_lease_ids.append(lease["lease_id"])
             known_owned_records.append(deepcopy(durable_record))
             # The first write's COMPLETE snapshot owns every later read
@@ -4339,11 +4514,12 @@ def _process_single_release_task(
         ref_resolver=ref_resolver,
         current_time=current_time, commit_status=commit_status,
         **reservation_context,
-        state_store=state_store, durable_record=durable_record, public_key=public_key or lease_public_key,
+        state_store=state_store, durable_record=durable_record, public_key=public_key,
         is_issuing_recovery=is_issuing_recovery, seen_originals=known_owned_records,
         receipt_ref_sha=pinned_ref_sha,
         expected_dispatch_ref_sha=expected_dispatch_ref_sha,
         state_store_factory=store_factory,
+        loaded_issuer=issuer,
     )
     if admission is None:
         # A competing reservation is not ours to replace or clean up.
@@ -4398,11 +4574,12 @@ def _process_single_release_task(
             ref_resolver=ref_resolver,
             current_time=current_time, commit_status=commit_status,
             **reservation_context,
-            state_store=state_store, durable_record=durable_record, public_key=public_key or lease_public_key,
+            state_store=state_store, durable_record=durable_record, public_key=public_key,
             is_issuing_recovery=is_issuing_recovery, seen_originals=known_owned_records,
             receipt_ref_sha=pinned_ref_sha,
             expected_dispatch_ref_sha=expected_dispatch_ref_sha,
             state_store_factory=store_factory,
+            loaded_issuer=issuer,
         )
         if retry_admission is None:
             return changed, None, [_AUTHORIZATION_CHANGED]
@@ -4473,11 +4650,12 @@ def _process_single_release_task(
         expected_request=expected_request,
         state_store=state_store,
         durable_record=durable_record,
-        public_key=public_key or lease_public_key,
+        public_key=public_key,
         is_issuing_recovery=is_issuing_recovery, seen_originals=known_owned_records,
         reserved_history=reserved_history, receipt_ref_sha=pinned_ref_sha,
         expected_dispatch_ref_sha=expected_dispatch_ref_sha,
         state_store_factory=store_factory,
+        loaded_issuer=issuer,
     )
     if post_admission is None:
         # A competing canonical writer is not a completed admission check.
@@ -4616,6 +4794,9 @@ def issue_manual_release_lease(
     issuer, settings_errors = issuer_settings(config)
     if issuer is None:
         return None, list(dict.fromkeys([*errors, *(settings_errors or [_ISSUER_NOT_ENABLED])]))
+    drift_errors = _effective_config_errors(config, loaded_issuer=issuer)
+    if drift_errors:
+        return None, list(dict.fromkeys([*errors, *drift_errors]))
     settings = _settings_for_environment(issuer, target_environment)
     if settings["state_uri"] is None:
         return None, list(dict.fromkeys([*errors, _ENVIRONMENT_NOT_MAPPED]))
@@ -4781,6 +4962,18 @@ def process_release_lease_issuance(
                     "message": "Release lease issuer configuration is invalid; no lease or deployment was attempted.",
                 },
             )
+        return False
+
+    drift_errors = _effective_config_errors(config, loaded_issuer=issuer)
+    if drift_errors:
+        write_activity_log(
+            config,
+            {
+                "type": "release_lease_issuer_configuration_blocked",
+                "errors": drift_errors,
+                "message": "Release lease issuer configuration drifted from disk; no lease or deployment was attempted.",
+            },
+        )
         return False
 
     changed = False

@@ -1319,15 +1319,40 @@ jobs:
           PRODUCTION_LEASE_STATE_URI: ${{ vars.ODP_PRODUCTION_RELEASE_LEASE_STATE_URI }}
         run: |
           set -euo pipefail
-          if [[ ! "${RELEASE_LEASE_STATE_URI}" =~ ^gs://[^/]+/.+ ]]; then
-            echo "Error: durable lease admission requires a shared gs://bucket/prefix state URI." >&2
-            exit 1
-          fi
-          if [ "${RELEASE_ENVIRONMENT}" = "staging" ] && [ -n "${PRODUCTION_LEASE_STATE_URI:-}" ] \
-            && [[ ! "${PRODUCTION_LEASE_STATE_URI}" =~ ^gs://[^/]+/.+ ]]; then
-            echo "Error: ODP_PRODUCTION_RELEASE_LEASE_STATE_URI must be production's shared gs://bucket/prefix lease store." >&2
-            exit 1
-          fi
+          python3 - <<'PY'
+          import os
+          import sys
+          from delivery_toolchain.release.release_lease import LeaseStateError, parse_gcs_state_uri
+
+          environment = os.environ.get("RELEASE_ENVIRONMENT", "")
+          active_uri = os.environ.get("RELEASE_LEASE_STATE_URI", "")
+          prod_uri = os.environ.get("PRODUCTION_LEASE_STATE_URI", "")
+
+          try:
+              active_store = parse_gcs_state_uri(active_uri, require_prefix=True)
+          except LeaseStateError:
+              print(
+                  "Error: durable lease admission requires a shared gs://bucket/prefix state URI.",
+                  file=sys.stderr,
+              )
+              raise SystemExit(1)
+
+          if environment == "staging" and prod_uri:
+              try:
+                  prod_store = parse_gcs_state_uri(prod_uri, require_prefix=True)
+              except LeaseStateError:
+                  print(
+                      "Error: ODP_PRODUCTION_RELEASE_LEASE_STATE_URI must be production's shared gs://bucket/prefix lease store.",
+                      file=sys.stderr,
+                  )
+                  raise SystemExit(1)
+              if active_store == prod_store:
+                  print(
+                      "Error: ODP_PRODUCTION_RELEASE_LEASE_STATE_URI must not match staging's normalized lease store.",
+                      file=sys.stderr,
+                  )
+                  raise SystemExit(1)
+          PY
 
       - name: Authenticate to Google Cloud for durable lease admission (WIF)
         uses: google-github-actions/auth@v2

@@ -76,12 +76,10 @@ to keep secret, and one it does not have to share at all:
 from __future__ import annotations
 
 import argparse
-import contextlib
 import copy
 import json
 import os
 import sys
-import threading
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -109,9 +107,11 @@ from delivery_toolchain.release.release_lease import (  # noqa: E402
     LeaseStateStore,
     admit_and_consume,
     build_receipt,
+    is_gcs_state_uri,
     lineage_recovery_errors,
     load_lease,
     load_public_key,
+    parse_gcs_state_uri,
     signature_errors,
 )
 from delivery_toolchain.release.release_manifest import (  # noqa: E402
@@ -141,31 +141,22 @@ PASSING_RECEIPT_RESULT = "pass"
 NOT_APPLICABLE_STATUS = "not-applicable"
 VERIFIER_NAME = "delivery_toolchain/release/check_runtime_admission.py"
 
-_REPLACE_GUARD_LOCK = threading.Lock()
-_replace_guard_count = 0
-_saved_no_replace_env: str | None = None
 
-
-@contextlib.contextmanager
-def without_git_replace_objects():
-    """Run git ancestry and evidence checks against original, unreplaced objects."""
-    global _replace_guard_count, _saved_no_replace_env
-    with _REPLACE_GUARD_LOCK:
-        if _replace_guard_count == 0:
-            _saved_no_replace_env = os.environ.get("GIT_NO_REPLACE_OBJECTS")
-            os.environ["GIT_NO_REPLACE_OBJECTS"] = "1"
-        _replace_guard_count += 1
+def _gcs_prefix_error(uri: str, label: str) -> str | None:
+    if not is_gcs_state_uri(uri):
+        return None
     try:
-        yield
-    finally:
-        with _REPLACE_GUARD_LOCK:
-            _replace_guard_count -= 1
-            if _replace_guard_count == 0:
-                if _saved_no_replace_env is None:
-                    os.environ.pop("GIT_NO_REPLACE_OBJECTS", None)
-                else:
-                    os.environ["GIT_NO_REPLACE_OBJECTS"] = _saved_no_replace_env
-                _saved_no_replace_env = None
+        parse_gcs_state_uri(uri, require_prefix=True)
+    except LeaseStateError as exc:
+        return f"{label}: {exc}"
+    return None
+
+
+def _store_identity(store: LeaseStateStore) -> tuple[str, Any]:
+    raw = str(store.directory)
+    if is_gcs_state_uri(raw):
+        return ("gcs", parse_gcs_state_uri(raw, require_prefix=True))
+    return ("local", Path(raw).resolve())
 
 
 def _staging_snapshot_source_errors(manifest: dict[str, Any]) -> list[str]:
@@ -260,8 +251,7 @@ def registry_admission_errors(
         errors.append(f"registry candidate_sha {candidate_sha!r} is not a valid SHA")
         candidate_sha = None
     elif SHA_PATTERN.fullmatch(release_sha):
-        with without_git_replace_objects():
-            errors.extend(check_candidate_ancestry(candidate_sha, release_sha, root))
+        errors.extend(check_candidate_ancestry(candidate_sha, release_sha, root))
 
     errors.extend(_gate_admission_errors(registry, environment, candidate_sha))
     return errors
@@ -416,15 +406,24 @@ def initial_release_admission_errors(
     lineage_errors: list[str] = list(lineage_store_errors or [])
     records: Any = None
     cross_environment = environment != INITIAL_RELEASE_LINEAGE_TARGET
+    try:
+        active_identity: tuple[str, Any] | None = _store_identity(state_store)
+    except LeaseStateError as exc:
+        lineage_errors.append(f"invalid lease state store URI: {exc}")
+        active_identity = None
     if not cross_environment:
         store: LeaseStateStore | None = state_store
-        if lineage_state_store is not None and str(lineage_state_store.directory) != str(
-            state_store.directory
-        ):
-            lineage_errors.append(
-                f"{INITIAL_RELEASE_LINEAGE_TARGET} admission reads its lineage from its "
-                "own lease store; a different --lineage-state-uri is refused"
+        if lineage_state_store is not None:
+            lineage_prefix_err = _gcs_prefix_error(
+                str(lineage_state_store.directory), "--lineage-state-uri"
             )
+            if lineage_prefix_err is not None:
+                lineage_errors.append(lineage_prefix_err)
+            elif active_identity is not None and _store_identity(lineage_state_store) != active_identity:
+                lineage_errors.append(
+                    f"{INITIAL_RELEASE_LINEAGE_TARGET} admission reads its lineage from its "
+                    "own lease store; a different --lineage-state-uri is refused"
+                )
     else:
         store = lineage_state_store
         if store is None and not lineage_errors:
@@ -435,13 +434,20 @@ def initial_release_admission_errors(
                 f"{INITIAL_RELEASE_LINEAGE_TARGET} admission, so it cannot prove "
                 f"{INITIAL_RELEASE_LINEAGE_TARGET} has never admitted a release"
             )
-        elif store is not None and str(store.directory) == str(state_store.directory):
-            lineage_errors.append(
-                f"--lineage-state-uri names the {environment} lease store itself; "
-                f"{INITIAL_RELEASE_LINEAGE_TARGET}'s lineage has to be read from "
-                f"{INITIAL_RELEASE_LINEAGE_TARGET}'s store"
+        elif store is not None:
+            lineage_prefix_err = _gcs_prefix_error(
+                str(store.directory), "--lineage-state-uri"
             )
-            store = None
+            if lineage_prefix_err is not None:
+                lineage_errors.append(lineage_prefix_err)
+                store = None
+            elif active_identity is not None and _store_identity(store) == active_identity:
+                lineage_errors.append(
+                    f"--lineage-state-uri names the {environment} lease store itself; "
+                    f"{INITIAL_RELEASE_LINEAGE_TARGET}'s lineage has to be read from "
+                    f"{INITIAL_RELEASE_LINEAGE_TARGET}'s store"
+                )
+                store = None
     if store is not None and not lineage_errors:
         try:
             keyed_records = store.list_keyed_records()
@@ -524,6 +530,9 @@ def admit_release(
     """Run the whole admission decision and consume the lease when it passes."""
 
     extra = list(manifest_errors or [])
+    active_store_err = _gcs_prefix_error(str(state_store.directory), "--lease-state-dir")
+    if active_store_err is not None and active_store_err not in extra:
+        extra.append(active_store_err)
     extra.extend(
         error
         for error in initial_release_admission_errors(
@@ -880,6 +889,16 @@ def main(argv: list[str] | None = None) -> int:
     except LeaseKeyError as exc:
         return fail([str(exc)])
 
+    active_uri_err = _gcs_prefix_error(args.lease_state_dir, "--lease-state-dir")
+    if active_uri_err is not None:
+        return fail([active_uri_err])
+
+    lineage_uri = str(args.lineage_state_uri or "").strip()
+    if lineage_uri:
+        lineage_uri_err = _gcs_prefix_error(lineage_uri, "invalid --lineage-state-uri")
+        if lineage_uri_err is not None:
+            return fail([lineage_uri_err])
+
     try:
         state_store = LeaseStateStore(args.lease_state_dir, require_existing=True)
     except LeaseStateError as exc:
@@ -923,7 +942,6 @@ def main(argv: list[str] | None = None) -> int:
     # admission errors, which refuse before the lease is consumed.
     lineage_state_store: LeaseStateStore | None = None
     lineage_store_errors: list[str] = []
-    lineage_uri = str(args.lineage_state_uri or "").strip()
     if (
         lineage_uri
         and isinstance(manifest, dict)

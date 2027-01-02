@@ -149,6 +149,8 @@ task 的檔案範圍內）。在它們被建立並填入變數之前，build 階
    現值，registry 與 manifest 亦從該精確 commit 的 Git tree 讀取（不讀工作區可變檔案）：
 
    ```bash
+   PANTHEON_STATUS_ROOT=<canonical status root> \
+   ODP_RELEASE_LEASE_PUBLIC_KEY=<與 hosted admission 一致的核准 Ed25519 公鑰 PEM> \
    python3 .orchestrator/release_lease.py issue \
      --task-id <TASK-ID> --environment staging \
      --github-repository <owner/repository> \
@@ -157,6 +159,13 @@ task 的檔案範圍內）。在它們被建立並填入變數之前，build 階
      --state-dir gs://<該環境的 bucket>/<prefix> \
      --private-key-file <離線簽發金鑰> --output <lease.json>
    ```
+
+   **乾淨程序前置**：人工 `issue` 與 Supervisor **雙方**都要求獨立提供的驗證公鑰
+   （`ODP_RELEASE_LEASE_PUBLIC_KEY`，內容須與 hosted admission 使用的
+   `vars.ODP_RELEASE_LEASE_PUBLIC_KEY` 一致）；**嚴禁**由此次簽署私鑰自行推導驗證公鑰。
+   在乾淨程序中若缺少 `PANTHEON_STATUS_ROOT` 或 `ODP_RELEASE_LEASE_PUBLIC_KEY`、設定與磁碟
+   canonical config／`config.local.json` overlay 漂移、或公鑰與簽署私鑰不符，均拒絕簽發並
+   保證零新增耐久租約。
 
    這四個來源參數只用來核對，不會被採用；`issue` 也不接受 `--status`、`--registry`、
    `--manifest`、`--archive-dir` 或 `--release-sha`。以下兩類拒絕都保證**零新增耐久租約與零派送**：
@@ -217,19 +226,22 @@ task 的檔案範圍內）。在它們被建立並填入變數之前，build 階
 
 #### 2. 逐一核對每個啟用 ref 的版本
 
+切換前先**逐一記錄簽發端與每個啟用 `dispatch_ref` 當下的實際 40 碼 commit SHA**，作為後續
+完整回復的固定基準（不得依賴合併後會持續前進的 `origin/dev`）。
+
 對每個環境設定的 `dispatch_ref` 各做一次，任何一個不符就不啟用該環境。解析規則與
 `resolve_ref_sha` 一致，直接查可信 repository（不是本地 `origin`），同時查分支、輕量 tag
-與 annotated tag 的 peeled target（`^{}`）：
+與 annotated tag 的 peeled target（`^{}`），且全程加 `--no-replace-objects` 讀取原始 Git 物件：
 
 ```bash
-git ls-remote https://github.com/<owner/repository>.git \
+git --no-replace-objects ls-remote https://github.com/<owner/repository>.git \
   "refs/heads/<ref>" "refs/tags/<ref>" "refs/tags/<ref>^{}"
-git fetch --no-tags --no-write-fetch-head \
+git --no-replace-objects fetch --no-tags --no-write-fetch-head \
   https://github.com/<owner/repository>.git <該 SHA>
-git grep -n -e '--require-dispatch-binding' <該 SHA> -- .github/workflows/deploy-dev.yml
-git grep -n -e 'def canonical_repository' <該 SHA> -- delivery_toolchain/release/release_lease.py
-git show <該 SHA>:docs/evidence/gates/RELEASE_GATE_REGISTRY.json
-git show <該 SHA>:docs/evidence/gates/RELEASE_MANIFEST.json
+git --no-replace-objects grep -n -e '--require-dispatch-binding' <該 SHA> -- .github/workflows/deploy-dev.yml
+git --no-replace-objects grep -n -e 'def canonical_repository' <該 SHA> -- delivery_toolchain/release/release_lease.py
+git --no-replace-objects show <該 SHA>:docs/evidence/gates/RELEASE_GATE_REGISTRY.json
+git --no-replace-objects show <該 SHA>:docs/evidence/gates/RELEASE_MANIFEST.json
 ```
 
 - 只有 `refs/heads/<ref>` 時取該 branch SHA；只有 tag 時取 `refs/tags/<ref>^{}`（annotated
@@ -328,9 +340,10 @@ python3 .orchestrator/release_lease.py revoke <lease_id> \
   `check_runtime_admission.py` 會因同庫 lineage 檢查而刻意拒絕 staging 首次發行
   （`--lineage-state-uri names the staging lease store itself`）；此時必須維持暫停 staging
   首次發行，嚴禁移除 `--lineage-state-uri` 或清除 production lineage。
-- **完整退回切換前的版本**：簽發端與**每一個**啟用 ref 的驗證端必須一起退回，且沒有在途預留
-  與未消耗的新版 lease。舊版設定檢查不認得 `environments` 與 `retired_state_uris`，兩者都要
-  移除。**不相容歷史與停發範圍**：切換前（`origin/dev`）的驗證器不含
+- **完整退回切換前的版本**：簽發端與**每一個**啟用 ref 的驗證端必須一起退回第 2 節切換前
+  所記錄的**實際 40 碼 SHA**（不得只寫成合併後會前進的 `origin/dev`），且沒有在途預留與未消耗
+  的新版 lease。舊版設定檢查不認得 `environments` 與 `retired_state_uris`，兩者都要移除。
+  **不相容歷史與停發範圍**：切換前（記錄之原 SHA）的驗證器不含
   `github_repository`／`dispatch_ref`／`dispatch_ref_sha`，無法驗證新版簽署租約的簽章——
   即使該新版租約已經撤銷或過期，在舊版對帳中仍會因簽章無法驗證而被拒絕。原紀錄與 production
   lineage 必須完整保留，不得刪除或改寫；以下範圍一律維持暫停：所有在現用庫或退役庫留有新版
