@@ -10243,19 +10243,27 @@ class PollWorkersRecoveryTests(unittest.TestCase):
         }
         status = {"tasks": [{"id": "FB-003", "status": "todo", "owner": "Copilot", "reviewer": "Codex"}]}
 
+        process_alive = True
         with (
             mock.patch.object(supervisor, "load_approval_state", return_value={"pending": [], "history": []}),
             mock.patch.object(supervisor, "load_status", return_value=status),
             mock.patch.object(supervisor, "load_provider_report", return_value={}),
-            mock.patch.object(supervisor, "pid_is_alive", return_value=True),
+            mock.patch.object(supervisor, "pid_is_alive", side_effect=lambda _pid: process_alive),
             mock.patch.object(supervisor, "update_from_log", side_effect=lambda *_args, **_kwargs: None),
             mock.patch.object(supervisor, "terminate_worker_pid") as terminate_worker_pid,
             mock.patch.object(supervisor, "write_activity_log") as write_activity_log,
         ):
+            # Told to stop, but it may still write: the run and its event stay open.
+            self.assertTrue(supervisor.poll_workers(config, state))
+            self.assertEqual(state["workers"]["run-1"]["status"], "stalled")
+            self.assertEqual(state["queue"]["events"]["evt-1"]["status"], "started")
+            self.assertEqual(write_activity_log.call_args.args[1]["type"], "worker_stop_requested")
+            process_alive = False
             changed = supervisor.poll_workers(config, state)
 
         self.assertTrue(changed)
         self.assertEqual(state["workers"]["run-1"]["status"], "failed")
+        self.assertIn("remained stalled", state["workers"]["run-1"]["last_error"])
         terminate_worker_pid.assert_called_once_with(1234)
         self.assertEqual(state["queue"]["events"]["evt-1"]["status"], "failed")
         self.assertEqual(write_activity_log.call_args.args[1]["type"], "worker_failed")

@@ -4,6 +4,10 @@ from __future__ import annotations
 
 """Worker lifecycle logic extracted from legacy supervisor."""
 
+import hashlib
+import json
+import os
+import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -955,6 +959,77 @@ def _quota_exit_fences_itself(
     )
 
 
+def _stop_exiting_writers(config: dict[str, Any], state: dict[str, Any], worker: dict[str, Any]) -> None:
+    """Tell what is left of an ending run to stop, and record once that its exit waits."""
+    # Writers are also found by checkout, so another live run there is not ours to stop.
+    if not any(
+        isinstance(other, dict)
+        and other_id != worker.get("run_id")
+        and str(other.get("task_id") or "") == str(worker.get("task_id") or "")
+        and (pid_is_alive(other.get("pid")) or pid_is_alive(other.get("child_pid")))
+        for other_id, other in (state.get("workers") or {}).items()
+    ):
+        terminate_worker_writers(worker)
+    if not worker.get("exit_waits_for_writers_since"):
+        worker["exit_waits_for_writers_since"] = utc_now()
+        write_activity_log(
+            config,
+            {
+                "type": "worker_exit_waits_for_writers",
+                "provider": worker.get("provider"),
+                "task_id": worker.get("task_id"),
+                "message": "Run ended with writers still alive in its checkout; it stays active until they exit.",
+                "worker_run_id": worker.get("run_id"),
+            },
+        )
+
+
+def _has_pending_approval(config: dict[str, Any], worker: dict[str, Any]) -> bool:
+    """Whether a decision is open for this run now; the tick read the queue earlier."""
+    return any(
+        item.get("worker_run_id") == worker.get("run_id")
+        for item in load_approval_state(config).get("pending", [])
+    )
+
+
+def _stop_hung_worker(config: dict[str, Any], worker: dict[str, Any], reason: str) -> None:
+    """Ask a hung run to stop, without settling it.
+
+    It can still write until it is gone, so what it leaves is backed up, sealed
+    and settled by the path every dead stalled run takes. The request is stored
+    on the run: neither late output nor a restart withdraws it.
+    """
+    if _has_pending_approval(config, worker):
+        # It is waiting for a decision. The next poll parks it.
+        return
+    terminate_worker_pid(worker.get("pid"))
+    worker["status"] = "stalled"
+    worker["supervisor_stop_reason"] = reason
+    write_activity_log(
+        config,
+        {
+            "type": "worker_stop_requested",
+            "provider": worker.get("provider"),
+            "task_id": worker.get("task_id"),
+            "message": reason,
+            "worker_run_id": worker.get("run_id"),
+        },
+    )
+    console_log(
+        f"worker stop requested: task={worker.get('task_id')} provider={worker.get('provider')} "
+        f"run={worker.get('run_id')} reason={reason}",
+        quiet=SUPERVISOR_LOG_QUIET,
+    )
+
+
+def _stopped_run_is_held(config: dict[str, Any], state: dict[str, Any], worker: dict[str, Any]) -> bool:
+    """Whether a run told to stop may not be sealed or settled yet."""
+    if worker_writers_are_alive(worker):
+        _stop_exiting_writers(config, state, worker)
+        return True
+    return _has_pending_approval(config, worker)
+
+
 def _owner_exit_has_live_writers(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -974,28 +1049,49 @@ def _owner_exit_has_live_writers(
         or (worker.get("status") in OWNER_EXIT_STATUSES and _quota_exit_fences_itself(config, worker, task))
     ):
         return False
-    # Writers are also found by checkout, so another live run there is not ours to stop.
-    if not any(
-        isinstance(other, dict)
-        and other_id != worker.get("run_id")
-        and str(other.get("task_id") or "") == str(worker.get("task_id") or "")
-        and (pid_is_alive(other.get("pid")) or pid_is_alive(other.get("child_pid")))
-        for other_id, other in (state.get("workers") or {}).items()
-    ):
-        terminate_worker_writers(worker)
-    if not worker.get("exit_waits_for_writers_since"):
-        worker["exit_waits_for_writers_since"] = utc_now()
-        write_activity_log(
-            config,
-            {
-                "type": "worker_exit_waits_for_writers",
-                "provider": worker.get("provider"),
-                "task_id": worker.get("task_id"),
-                "message": "Owner run ended with writers still alive in its checkout; it stays active until they exit.",
-                "worker_run_id": worker.get("run_id"),
-            },
-        )
+    _stop_exiting_writers(config, state, worker)
     return True
+
+
+@_entrypoint
+def exit_is_held(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    worker: dict[str, Any],
+    task: dict[str, Any] | None,
+    *,
+    process_alive: bool,
+) -> bool:
+    """Whether an ended active run may not be backed up, sealed or settled yet.
+
+    The one answer for every path that settles an exit. An entrypoint, because
+    boot reconciliation settles exits before any poll has bound this module.
+    """
+    status = worker.get("status")
+    if (
+        not process_alive
+        and not _runner_reports_failure(worker)
+        and status in PARKED_LIVE_WRITER_STATUSES
+        and worker_writers_are_alive(worker)
+    ):
+        # A parked run whose wrapper is gone still occupies its slot while a
+        # child or tracked writer is alive. Keep it active until those processes
+        # exit instead of killing, reaping, or failing it.
+        return True
+    if status in OWNER_EXIT_STATUSES and (
+        _stopped_run_is_held(config, state, worker)
+        if worker.get("supervisor_stop_reason")
+        else _owner_exit_has_live_writers(config, state, worker, task)
+    ):
+        return True
+    # Even after a failed runner marker, a non-owner parked run keeps its slot
+    # until lingering child or tracked writers exit.
+    return (
+        status in PARKED_LIVE_WRITER_STATUSES
+        and not process_alive
+        and not _quota_exit_fences_itself(config, worker, task)
+        and worker_writers_are_alive(worker)
+    )
 
 
 def _own_handoff_block(state: dict[str, Any], worker: dict[str, Any]) -> dict[str, Any] | None:
@@ -1013,13 +1109,13 @@ def _proven_time(value: Any) -> datetime | None:
     return moment if moment is not None and moment.tzinfo is not None else None
 
 
-def _review_return_hold(
+def _owner_run_hold(
     config: dict[str, Any],
     state: dict[str, Any],
     worker: dict[str, Any],
     task: dict[str, Any],
 ) -> str | None:
-    """Why this run may not take its review back, whatever its seal says, or None.
+    """Why this run may not answer for its card and checkout, whatever its seal says, or None.
 
     Every answer comes from the canonical card, the queue, the approval store,
     the process table and Git as they are now. Anything unproven keeps the card
@@ -1027,7 +1123,8 @@ def _review_return_hold(
     """
     run_id = worker.get("run_id")
     task_id = str(worker.get("task_id") or "")
-    if str(task.get("approved_head") or "").strip() or runtime_ai_status.current_pre_review(task):
+    in_review = str(task.get("status") or "").lower() == "review"
+    if in_review and (str(task.get("approved_head") or "").strip() or runtime_ai_status.current_pre_review(task)):
         return "review_already_decided"
     if (
         task_is_human_gate(task)
@@ -1050,7 +1147,9 @@ def _review_return_hold(
     submitted_at = None
     # An exit this poll saw itself may leave a card that names no candidate at
     # all. A run settled earlier has to prove which submission its seal is about.
-    if submission is not None or str(worker.get("status") or "").lower() in TERMINAL_WORKER_STATUSES:
+    if in_review and (
+        submission is not None or str(worker.get("status") or "").lower() in TERMINAL_WORKER_STATUSES
+    ):
         if not review_submission_is_complete(config, task):
             return "submission_incomplete"
         # A helper submits under its own name and its claim is gone afterwards.
@@ -1220,7 +1319,7 @@ def _return_unsealed_review_to_owner(
         # Recorded even if something holds the card now, so that a later poll can
         # judge this same seal again once that is over.
         record_unsealed_worker_handoff(config, state, worker, task, seal)
-    refusal = _review_return_hold(config, state, worker, task)
+    refusal = _owner_run_hold(config, state, worker, task)
     if refusal is None and block is not None:
         seal, mismatch = _recorded_seal(config, state, worker, task, block)
         refusal = f"seal_mismatch:{mismatch}" if mismatch else None
@@ -1251,6 +1350,243 @@ def _return_unsealed_review_to_owner(
             },
         )
     return False, taken
+
+
+# Holds that end by themselves. Every other refusal of a settled run is final.
+_PASSING_OWNER_RUN_HOLDS = frozenset(
+    {"held_for_human", "helper_claim_present", "another_run_in_flight", "pending_approval", "writer_alive"}
+)
+
+
+# Backups taken while a run was being settled. One taken later, by a refused lease
+# or a repair, shows what was on disk by then and not whose work it was.
+_EXIT_BACKUP_TRIGGERS = frozenset(
+    {"missing_process", "runner_failed", "expired_lease", "reaped_dead_stalled_worker", "sibling_fenced"}
+)
+
+
+def _exit_backup_mismatch(folder: Path, manifest: dict[str, Any], workspace: Path) -> str | None:
+    """Why this backup does not hold exactly what the checkout holds now, or None."""
+
+    def digest(path: Path) -> str:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    patches = {"staged.patch": ["--cached"], "unstaged.patch": []}
+    try:
+        checksums = json.loads((folder / "backup_checksums.sha256").read_text(encoding="utf-8"))
+        if not {"manifest.json", *patches} <= set(checksums):
+            return "exit_backup_damaged"
+        for name, recorded in checksums.items():
+            saved = folder / name
+            if saved.is_symlink():
+                actual = "symlink:" + hashlib.sha256(os.readlink(saved).encode("utf-8")).hexdigest()
+            else:
+                actual = digest(saved)
+            if actual != recorded:
+                return "exit_backup_damaged"
+        files = {entry["path"]: entry for entry in manifest["files"]}
+        codes = {(entry["status_code"], path) for path, entry in files.items()}
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        return "exit_backup_damaged"
+
+    with worker_workspace._without_optional_git_locks():
+        status = subprocess.run(
+            ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"],
+            cwd=workspace,
+            capture_output=True,
+            check=False,
+        )
+        if status.returncode != 0:
+            return "checkout_unreadable"
+        # Compared before any body is read: only what the backup already hashed is.
+        moved = codes ^ set(worker_workspace._parse_porcelain_entries(status.stdout))
+        if moved:
+            return f"changed_since_backup:{min(path for _code, path in moved)}"
+        for path, entry in files.items():
+            place = workspace / path
+            try:
+                if entry.get("is_symlink") and entry.get("symlink_target") is not None:
+                    same = place.is_symlink() and os.readlink(place) == entry["symlink_target"]
+                elif entry.get("is_file") and entry.get("sha256"):
+                    same = place.is_file() and not place.is_symlink() and digest(place) == entry["sha256"]
+                elif entry.get("is_symlink") or entry.get("is_file") or entry.get("is_dir"):
+                    return f"exit_backup_lacks_content:{path}"
+                else:
+                    same = not os.path.lexists(place)
+            except OSError:
+                return f"checkout_unreadable:{path}"
+            if not same:
+                return f"changed_since_backup:{path}"
+        # File bytes say nothing about what is staged, nor about modes.
+        for name, scope in patches.items():
+            diff = subprocess.run(
+                ["git", "-c", "diff.autoRefreshIndex=false", "diff", *scope, "--binary", "--no-textconv", "--no-ext-diff"],
+                cwd=workspace,
+                capture_output=True,
+                check=False,
+            )
+            if diff.returncode != 0:
+                return "checkout_unreadable"
+            if diff.stdout != (folder / name).read_bytes():
+                return f"changed_since_backup:{name}"
+    return None
+
+
+def _exit_backup_gap(config: dict[str, Any], worker: dict[str, Any], seal: Any) -> str | None:
+    """Why no backup from this run's own exit vouches for the sealed content, or None."""
+    task_id = str(worker.get("task_id") or "")
+    root = config_path(config, "status_file").parents[0] / ".orchestrator" / "worktree-dirt-backups"
+    gap = "exit_backup_missing"
+    for folder in sorted(root.glob(f"{worker_workspace._task_id_slug(task_id)}-*")):
+        try:
+            manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if (
+            not isinstance(manifest, dict)
+            or not worker.get("run_id")
+            or manifest.get("run_id") != worker["run_id"]
+            or manifest.get("task_id") != task_id
+            or str(manifest.get("trigger") or "").split(":")[0] not in _EXIT_BACKUP_TRIGGERS
+        ):
+            continue
+        if manifest.get("branch") != worker.get("workspace_branch"):
+            gap = "changed_since_backup:branch"
+        elif manifest.get("head_sha") != seal.head_sha:
+            gap = "changed_since_backup:head_sha"
+        else:
+            gap = _exit_backup_mismatch(folder, manifest, Path(str(worker["workspace_path"])))
+            if gap is None:
+                return None
+    return gap
+
+
+def _seal_settled_owner_work(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    worker: dict[str, Any],
+    task: dict[str, Any],
+) -> str | None:
+    """Record the seal a settled run never got, or say which proof is missing.
+
+    Nobody sealed that checkout when the run ended. File times and counts cannot
+    say who wrote it, so only content saved under this run's name at its own exit
+    counts, and the checkout still has to hold exactly that. No new copy is made.
+    """
+    metadata = (worker.get("request_snapshot") or {}).get("metadata")
+    metadata = metadata if isinstance(metadata, dict) else {}
+    if any(
+        not worker.get(field) or metadata.get(field) != worker[field]
+        for field in ("workspace_path", "workspace_branch")
+    ):
+        return "dispatch_workspace_mismatch"
+    workspace_task_id = str(metadata.get("workspace_task_id") or worker.get("task_id") or "")
+    lease = ((state.get("worker_worktrees") or {}).get("leases") or {}).get(workspace_task_id)
+    if not isinstance(lease, dict):
+        return "lease_record_missing"
+    if (
+        not worker.get("queue_event_id")
+        or lease.get("last_queue_event_id") != worker["queue_event_id"]
+        or lease.get("path") != worker["workspace_path"]
+        or lease.get("branch") != worker["workspace_branch"]
+    ):
+        return "lease_is_not_this_run"
+    try:
+        if worker_workspace.normalize_protected_paths(
+            metadata.get("protected_paths")
+        ) != worker_workspace.task_protected_paths(task):
+            return "protected_policy_drift"
+    except worker_workspace.ProtectedPathPolicyError:
+        return "protected_policy_invalid"
+    # On a copy: a refusal leaves the recorded observation as it was.
+    probe = dict(worker)
+    observe_worker_worktree_activity(config, state, probe, task)
+    activity = probe.get("worktree_activity") or {}
+    if activity.get("status") != "verified":
+        return f"checkout_unverified:{activity.get('reason')}"
+
+    # Sealed before the comparison: bytes that change after this point no longer
+    # match the seal, and the lease gate refuses them.
+    seal = seal_worker_handoff(config, state, worker, task)
+    if seal.accepted:
+        return "nothing_unsaved"
+    if seal.reason != "owner_dirty" or not seal.head_sha or not seal.dirt_fingerprint:
+        return f"seal_refused:{seal.reason}"
+    gap = _exit_backup_gap(config, worker, seal)
+    if gap is None:
+        record_unsealed_worker_handoff(config, state, worker, task, seal)
+    return gap
+
+
+def _recover_settled_owner_work(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    worker: dict[str, Any],
+    task_map: dict[str, dict[str, Any]],
+) -> bool:
+    """Judge, once, what a run left that was settled without a seal.
+
+    Its owner can never lease that dirty checkout again. Either the work is proven
+    to be this run's and gets its seal, or it stays where it is and the missing
+    proof is named. The queue event is not needed and never recreated; the board
+    and the run's own outcome stay as they are.
+    """
+    task_id = str(worker.get("task_id") or "")
+    if (
+        str(worker.get("status") or "").lower() != "failed"
+        or worker.get("handoff_recovery_judged")
+        or worker.get("progress_outcome") == "handoff_seal_rejected"
+        or str(worker.get("workspace_mode") or "") != "isolated_worktree"
+        or _own_handoff_block(state, worker) is not None
+        or str((task_map.get(task_id) or {}).get("status") or "").lower() not in {"todo", "in_progress"}
+        or not worker_workspace._dead_owner_continuation_eligible(config, worker, task_map.get(task_id))
+    ):
+        return False
+    started_at = _proven_time(worker.get("started_at"))
+    for other in (state.get("workers") or {}).values():
+        if other is worker or not isinstance(other, dict) or str(other.get("task_id") or "") != task_id:
+            continue
+        other_started_at = _proven_time(other.get("started_at"))
+        if (
+            started_at is not None
+            and other_started_at is not None
+            and other_started_at > started_at
+            and worker_workspace._dead_owner_continuation_eligible(config, other, task_map[task_id])
+        ):
+            # Plain history: the newer run answers for the checkout.
+            return False
+    # This poll's board may be older than the run's last write.
+    task = worker_workspace.canonical_task_record(config, task_id)
+    if (
+        not isinstance(task, dict)
+        or str(task.get("status") or "").lower() not in {"todo", "in_progress"}
+        or not worker_workspace._dead_owner_continuation_eligible(config, worker, task)
+    ):
+        return False
+    refusal = _owner_run_hold(config, state, worker, task)
+    if refusal is None:
+        refusal = _seal_settled_owner_work(config, state, worker, task)
+    if refusal not in _PASSING_OWNER_RUN_HOLDS:
+        worker["handoff_recovery_judged"] = True
+    if refusal is None:
+        worker["handoff_recovery_refusal"] = None
+        return True
+    if worker.get("handoff_recovery_refusal") == refusal:
+        return False
+    worker["handoff_recovery_refusal"] = refusal
+    if refusal != "nothing_unsaved":
+        write_activity_log(
+            config,
+            {
+                "type": "worker_handoff_recovery_refused",
+                "provider": worker.get("provider"),
+                "task_id": worker.get("task_id"),
+                "message": f"Unsaved work of a settled owner run was left as it is: {refusal}.",
+                "worker_run_id": worker.get("run_id"),
+                "reason": refusal,
+            },
+        )
+    return True
 
 
 @_entrypoint
@@ -1394,6 +1730,8 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
                     )
                 ):
                     changed = True
+                elif _recover_settled_owner_work(config, state, worker, task_map):
+                    changed = True
                 continue
         previous_last_event_at = worker.get("last_event_at")
         previous_last_process_activity_at = worker.get("last_process_activity_at")
@@ -1485,40 +1823,20 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
             # wrapper exits. Stop a lingering wrapper before preserving the
             # worktree so no process can write while it is being copied.
             terminate_worker_pid(worker.get("pid"))
-        alive = process_alive and not runner_reports_failure
+        stop_reason = worker.get("supervisor_stop_reason")
+        alive = process_alive and not runner_reports_failure and not stop_reason
         worktree_preserved = False
         observed_task = task_map.get(str(worker.get("task_id") or ""))
-        writers_remain = False
-        if not alive:
-            if (
-                not process_alive
-                and not runner_reports_failure
-                and worker.get("status") in PARKED_LIVE_WRITER_STATUSES
-                and worker_writers_are_alive(worker)
-            ):
-                # A parked run whose wrapper is gone still occupies its slot while
-                # a child or tracked writer is alive. Keep it active until those
-                # processes exit instead of killing, reaping, or failing it.
-                writers_remain = True
-            elif worker.get("status") in OWNER_EXIT_STATUSES:
-                writers_remain = _owner_exit_has_live_writers(config, state, worker, observed_task)
-                if not writers_remain:
-                    # This poll read the board before it saw the exit, and the run may
-                    # have submitted in between. Its writers are gone, so what the
-                    # board says now is what every branch below has to settle.
-                    live_task = worker_workspace.canonical_task_record(config, worker.get("task_id"))
-                    if live_task is not None:
-                        task_map[str(worker.get("task_id"))] = live_task
-            if (
-                not writers_remain
-                and not process_alive
-                and worker.get("status") in PARKED_LIVE_WRITER_STATUSES
-                and not _quota_exit_fences_itself(config, worker, observed_task)
-                and worker_writers_are_alive(worker)
-            ):
-                # Even after a failed runner marker, a non-owner parked run keeps
-                # its slot until lingering child or tracked writers exit.
-                writers_remain = True
+        writers_remain = not alive and exit_is_held(
+            config, state, worker, observed_task, process_alive=process_alive
+        )
+        if not alive and not writers_remain and worker.get("status") in OWNER_EXIT_STATUSES:
+            # This poll read the board before it saw the exit, and the run may
+            # have submitted in between. Its writers are gone, so what the
+            # board says now is what every branch below has to settle.
+            live_task = worker_workspace.canonical_task_record(config, worker.get("task_id"))
+            if live_task is not None:
+                task_map[str(worker.get("task_id"))] = live_task
 
         # Bind the result before releasing this run's helper claim. A replacement
         # generation must never inherit its exit or its failure.
@@ -1683,7 +2001,9 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
                 queue_status = "completed"
             else:
                 worker["status"] = "failed"
-                message = "Reaped dead stalled worker with no durable task progress; capacity released for redispatch."
+                message = stop_reason or (
+                    "Reaped dead stalled worker with no durable task progress; capacity released for redispatch."
+                )
                 worker["last_error"] = message
                 queue_status = "failed"
             worker["last_event_at"] = utc_now()
@@ -2127,6 +2447,8 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
                     if resumed:
                         for field in ("runner_status", "exit_code", "runner_finished_at", "runner_signal", "signal"):
                             worker.pop(field, None)
+                        # None, not pop: the saved copy would bring it back.
+                        worker["supervisor_stop_reason"] = None
                         # Only a session that actually started again is reported
                         # as resumed; a refused one is failed below instead.
                         write_activity_log(
@@ -2247,28 +2569,11 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
             if hard_inactivity_after > 0 and disk_activity_dt is not None:
                 inactive_seconds = (now - disk_activity_dt.astimezone(UTC)).total_seconds()
                 if inactive_seconds >= hard_inactivity_after:
-                    terminate_worker_pid(worker.get("pid"))
-                    worker["status"] = "failed"
-                    worker["last_event_at"] = utc_now()
-                    worker["last_error"] = (
-                        f"Worker produced no storage activity for {int(inactive_seconds)} seconds "
-                        "while still reporting heartbeats; terminated for redispatch."
-                    )
-                    write_activity_log(
+                    _stop_hung_worker(
                         config,
-                        {
-                            "type": "worker_failed",
-                            "provider": worker.get("provider"),
-                            "task_id": worker.get("task_id"),
-                            "message": worker["last_error"],
-                            "worker_run_id": worker["run_id"],
-                        },
-                    )
-                    finalize_queue_event_record(config, state, worker, "failed", worker["last_error"])
-                    console_log(
-                        f"worker terminated after hard inactivity: task={worker.get('task_id')} "
-                        f"provider={worker.get('provider')} run={worker.get('run_id')}",
-                        quiet=SUPERVISOR_LOG_QUIET,
+                        worker,
+                        f"Worker produced no storage activity for {int(inactive_seconds)} seconds "
+                        "while still reporting heartbeats; terminated for redispatch.",
                     )
                     changed = True
                     continue
@@ -2285,24 +2590,11 @@ def poll_workers(config: dict[str, Any], state: dict[str, Any], provider_report:
                 last_dt = max(activity_times)
                 stalled_for_seconds = (now - last_dt).total_seconds()
                 if worker.get("status") == "stalled" and stalled_for_seconds >= stall_after * 2:
-                    terminate_worker_pid(worker.get("pid"))
-                    worker["status"] = "failed"
-                    worker["last_event_at"] = utc_now()
-                    worker["last_error"] = f"Worker remained stalled for {int(stalled_for_seconds)} seconds and was terminated for redispatch."
-                    write_activity_log(
+                    _stop_hung_worker(
                         config,
-                        {
-                            "type": "worker_failed",
-                            "provider": worker.get("provider"),
-                            "task_id": worker.get("task_id"),
-                            "message": worker["last_error"],
-                            "worker_run_id": worker["run_id"],
-                        },
-                    )
-                    finalize_queue_event_record(config, state, worker, "failed", worker["last_error"])
-                    console_log(
-                        f"worker terminated after extended stall: task={worker.get('task_id')} provider={worker.get('provider')} run={worker.get('run_id')}",
-                        quiet=SUPERVISOR_LOG_QUIET,
+                        worker,
+                        f"Worker remained stalled for {int(stalled_for_seconds)} seconds "
+                        "and was terminated for redispatch.",
                     )
                     changed = True
                     continue

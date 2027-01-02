@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
@@ -7075,7 +7076,7 @@ class TerminalLocalHandoffPollTests(unittest.TestCase):
 
     REPORT = {"agent_adapters": {"claude": {"can_auto_deliver": True, "delivery_mode": "claude_cli"}}}
 
-    def _tick(self, *, boot: bool = False, dispatch: bool = True) -> dict[str, Any]:
+    def _tick(self, *, boot: bool = False, dispatch: bool = True, ready: bool = False, rescan: bool = False) -> dict[str, Any]:
         """One whole supervisor cycle, from the state file back to the state file.
 
         Only stages unrelated to the queue are stubbed. Load, boot, poll, reconcile,
@@ -7109,6 +7110,13 @@ class TerminalLocalHandoffPollTests(unittest.TestCase):
             "loaded_runtime_provenance": {"code_sha": "fixture", "config_digest": "fixture"},
             "check_control_plane": False,
         }
+        if ready:
+            # The real ready dispatcher, without this host's own workers.
+            del stubs["dispatch_ready_tasks"]
+            stubs["scan_live_worker_pids_by_agent"] = {}
+        if rescan:
+            # ``events.enqueue_runtime_events``: the state is read again before the poll.
+            stubs.update(enqueue_runtime_events_enabled=True, run_scan=False)
         patchers = [
             mock.patch.object(supervisor, name, return_value=value)
             for name, value in stubs.items()
@@ -7121,7 +7129,7 @@ class TerminalLocalHandoffPollTests(unittest.TestCase):
         for patcher in patchers:
             patcher.start()
         try:
-            supervisor.run_once(self.config, watch=False, once=True)
+            supervisor.run_once(self.config, watch=rescan, once=True)
         finally:
             for patcher in patchers:
                 patcher.stop()
@@ -7759,6 +7767,593 @@ class TerminalLocalHandoffPollTests(unittest.TestCase):
         self.assertEqual(classify(worker, ready, terminal_statuses={"done"}, local_handoff_verified=True), "no_progress")
         review = {"request_snapshot": {"reason": "review_ready_dispatch", "metadata": {"task": {"id": "T"}}}}
         self.assertEqual(classify(review, {**task, "status": "review"}, terminal_statuses={"done"}, local_handoff_verified=True), "no_progress")
+
+
+class HungOwnerExitTests(unittest.TestCase):
+    """A run stopped for being hung leaves its owner work that can be resumed.
+
+    First seen on DEV-FIX-566894C65FA2F9DD: the poll signalled the stalled owner
+    and settled its event in the same tick, so nobody backed up or sealed the two
+    edited files and every later lease was refused. Real checkout, real runner,
+    real lease gate.
+    """
+
+    TASK_ID = TerminalLocalHandoffPollTests.TASK_ID
+    BRANCH = TerminalLocalHandoffPollTests.BRANCH
+    setUp = TerminalLocalHandoffPollTests.setUp
+    _write_board = TerminalLocalHandoffPollTests._write_board
+    _set_task = TerminalLocalHandoffPollTests._set_task
+    _commit = TerminalLocalHandoffPollTests._commit
+    _prepare = TerminalLocalHandoffPollTests._dispatch
+    _poll = TerminalLocalHandoffPollTests._poll
+    _tick = TerminalLocalHandoffPollTests._tick
+    _launch_spy = TerminalLocalHandoffPollTests._launch_spy
+    REPORT = TerminalLocalHandoffPollTests.REPORT
+
+    KINDS = {
+        "stalled": ({"stall_after_seconds": 0, "hard_inactivity_seconds": 0}, "remained stalled"),
+        "silent on disk": ({"stall_after_seconds": 9000, "hard_inactivity_seconds": 0.001}, "no storage activity"),
+    }
+    # Two files change. After the stop signal it writes again, but only once the test lets it go.
+    HUNG_OWNER = (
+        "import pathlib, signal, sys, time\n"
+        "tree = pathlib.Path(sys.argv[1])\n"
+        "def stop(*_):\n"
+        "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "    while not pathlib.Path(sys.argv[3]).exists(): time.sleep(0.05)\n"
+        "    (tree / 'README.md').write_text('finished edit\\n'); (tree / 'late.py').write_text('late = 1\\n')\n"
+        "    sys.exit(143)\n"
+        "signal.signal(signal.SIGTERM, stop); (tree / 'README.md').write_text('half an edit\\n')\n"
+        "pathlib.Path(sys.argv[2]).touch(); time.sleep(120)\n"
+    )
+
+    # -- fixture ---------------------------------------------------------
+
+    @staticmethod
+    def _at(seconds: int) -> str:
+        return (datetime.now(UTC) + timedelta(seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def _in_progress_run(self, *, pushed: bool = True) -> None:
+        self._prepare()
+        self.worker["request_snapshot"]["reason"] = "owned_in_progress_dispatch"
+        self.worker["started_at"] = self._at(-5)
+        if pushed:
+            self._commit()
+            _git_run(self.worktree, "push", "--quiet", "origin", self.BRANCH)
+            supervisor.runtime_ai_status._TASK_SHA_CACHE.clear()
+        self.head = _git_run(self.worktree, "rev-parse", "HEAD")
+
+    def _start_hung_owner(self) -> None:
+        ready, self.may_exit = self.root / "ready", self.root / "may-exit"
+        marker = self.root / "hung-status.json"
+        env = {key: value for key, value in os.environ.items() if not key.startswith(("ORCH_", "PANTHEON_"))}
+        config = json.loads((THIS_DIR / "config.example.json").read_text(encoding="utf-8"))
+        (self.root / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        self.runner, _ = supervisor.spawn_background_process(
+            [sys.executable, "-c", self.HUNG_OWNER, str(self.worktree), str(ready), str(self.may_exit)],
+            cwd=self.worktree,
+            log_path=self.root / "hung.log",
+            env={**env, "ORCH_CONFIG_PATH": str(self.root / "config.json")},
+            run_id="run-1",
+            heartbeat_path=self.root / "hung-heartbeat.json",
+            status_path=marker,
+        )
+        self.addCleanup(self._end_hung_owner)
+        self.worker.update(
+            pid=self.runner.pid, runner_status_path=str(marker), last_event_at=self._at(-3600),
+            last_disk_activity_at=self._at(-7200),
+        )
+        deadline = time.monotonic() + 60
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(ready.exists())
+
+    def _end_hung_owner(self) -> None:
+        for pid in supervisor.worker_writer_pids({"pid": self.runner.pid, "workspace_path": str(self.worktree)}):
+            os.kill(pid, signal.SIGKILL)
+        self.runner.wait()
+
+    def _poll_until_stopped(self) -> None:
+        for _ in range(8):
+            self._poll()
+            if self.worker.get("supervisor_stop_reason") or self.worker["status"] == "failed":
+                return
+        self.fail(f"the hung run was never stopped: {self.worker['status']}")
+
+    def _wait_for_exit(self) -> None:
+        self.assertTrue(supervisor.worker_writers_are_alive(self.worker), "a writer must have outlived the stop so far")
+        self.may_exit.touch()
+        deadline = time.monotonic() + 60
+        while supervisor.worker_writers_are_alive(self.worker) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(supervisor.worker_writers_are_alive(self.worker))
+
+    def _activity(self, kind: str) -> list[dict[str, Any]]:
+        path = self.root / "activity.jsonl"
+        lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+        return [entry for entry in map(json.loads, lines) if entry.get("type") == kind]
+
+    def _backups(self) -> int:
+        folder = self.root / ".orchestrator" / "worktree-dirt-backups"
+        return len(list(folder.iterdir())) if folder.exists() else 0
+
+    def _block(self) -> dict[str, Any] | None:
+        return (self.state.get("worker_worktrees") or {}).get("handoff_blocks", {}).get(self.TASK_ID)
+
+    def _lease(self, agent: str = "Claude", reason: str = "owned_in_progress_dispatch") -> tuple[bool, str | None]:
+        request = DeliveryRequest(
+            agent_id=agent.lower(), provider=agent.lower(), delivery_mode="test", message="go",
+            task_id=self.TASK_ID, reason=reason, metadata={"task": dict(self.task)},
+        )
+        return supervisor.prepare_worker_workspace(
+            self.config, self.state, request, queue_event_id="evt-next", target_agent=agent, base_cache={}
+        )
+
+    def _assert_owner_alone_can_resume(self) -> None:
+        self.assertFalse(self._lease("Codex", "review_ready_dispatch")[0])
+        leased, message = self._lease()
+        self.assertTrue(leased, message)
+        self.assertEqual(_git_run(self.worktree, "rev-parse", "HEAD"), self.head)
+
+    def _queued(self) -> list[tuple[str, str]]:
+        lines = (self.root / "event_queue.jsonl").read_text(encoding="utf-8").splitlines()
+        return [(event["target_agent"], event["reason"]) for event in map(json.loads, lines)]
+
+    def _dispatch_round(self) -> None:
+        with (
+            mock.patch.object(supervisor, "scan_live_worker_pids_by_agent", return_value={}),
+            mock.patch.object(supervisor, "agent_auto_dispatch_block_reason", return_value=None),
+        ):
+            supervisor.dispatch_ready_tasks(self.config, self.state, provider_report={})
+
+    # -- the stop itself -------------------------------------------------
+
+    def test_hung_owner_is_settled_and_sealed_once_after_its_last_write(self) -> None:
+        for (kind, (limits, reason)), pushed in product(self.KINDS.items(), (True, False)):
+            with self.subTest(kind=kind, pushed=pushed):
+                self.setUp()
+                self.config["supervisor"] = limits
+                self._in_progress_run(pushed=pushed)
+                self._start_hung_owner()
+                self._poll_until_stopped()
+
+                # Told to stop, still writing: nothing is settled, saved or handed over.
+                for _ in range(2):
+                    self.assertEqual(self.worker["status"], "stalled")
+                    self.assertEqual(self.state["queue"]["events"]["evt-1"]["status"], "started")
+                    self.assertEqual((self._block(), self._backups()), (None, 0))
+                    self._poll()
+                self.assertFalse(self._lease()[0])
+
+                self._wait_for_exit()
+                backups = self._backups()  # a refused lease keeps its own copy
+                self._poll()
+                # A pushed commit is progress by the rule every dead stalled run is judged by.
+                outcome = "completed" if pushed else "failed"
+                self.assertEqual(self.worker["status"], outcome)
+                self.assertEqual(self.state["queue"]["events"]["evt-1"]["status"], outcome)
+                self.assertIn(reason, self.worker["supervisor_stop_reason"])
+                if not pushed:
+                    self.assertEqual(self.worker["last_error"], self.worker["supervisor_stop_reason"])
+                self.assertEqual((self.worktree / "README.md").read_text(encoding="utf-8"), "finished edit\n")
+                self.assertEqual((self._block()["reason"], self._block()["source_run_id"]), ("owner_dirty", "run-1"))
+                self.assertEqual(self._block()["head_sha"], self.head)
+
+                # Later polls and a restart add nothing.
+                sealed = dict(self._block())
+                self.state = json.loads(json.dumps(self.state))
+                supervisor.reconcile_runtime_on_boot(self.config, self.state)
+                for _ in range(3):
+                    self._poll()
+                self.assertEqual(self._block(), sealed)
+                self.assertEqual(self._backups(), backups + 1)
+                self.assertEqual(len(self._activity("worker_death_worktree_preserved")), 1)
+                self.assertEqual(len(self._activity("worker_stop_requested")), 1)
+                for _ in range(3):
+                    self._dispatch_round()
+                self.assertEqual(self._queued(), [("claude", "owned_in_progress_dispatch")])
+                self._assert_owner_alone_can_resume()
+
+    def test_restart_while_the_hung_owner_is_exiting_still_seals_it_once(self) -> None:
+        for exited_first in (True, False):
+            with self.subTest(exited_first=exited_first):
+                self.setUp()
+                self.config["supervisor"] = self.KINDS["stalled"][0]
+                self._in_progress_run()
+                self._start_hung_owner()
+                self._poll_until_stopped()
+                self.state = json.loads(json.dumps(self.state))
+                self.worker = self.state["workers"]["run-1"]
+                if exited_first:
+                    self._wait_for_exit()
+                supervisor.reconcile_runtime_on_boot(self.config, self.state)
+                self._poll()
+                if not exited_first:
+                    self.assertEqual((self.worker["status"], self._block()), ("stalled", None))
+                    self._wait_for_exit()
+                for _ in range(2):
+                    self._poll()
+                self.assertIn(self.worker["status"], {"completed", "failed"})
+                self.assertEqual(self._backups(), 1)
+                self._assert_owner_alone_can_resume()
+
+    def test_hung_run_waiting_for_a_decision_is_not_stopped_or_sealed(self) -> None:
+        self.config["supervisor"] = self.KINDS["silent on disk"][0]
+        pending = {"approval_id": "ap-1", "worker_run_id": "run-1", "status": "pending", "created_at": self._at(0)}
+        queue = self.root / "approval_queue.json"
+        undecided = json.dumps({"pending": [pending], "history": []})
+        self._in_progress_run()
+        self._start_hung_owner()
+        # The request lands after this tick read the queue.
+        read, first = supervisor.load_approval_state, [{"pending": [], "history": []}]
+        queue.write_text(undecided, encoding="utf-8")
+        with mock.patch.object(
+            supervisor, "load_approval_state", side_effect=lambda config: first.pop() if first else read(config)
+        ):
+            self._poll()
+        self.assertIsNone(self.worker.get("supervisor_stop_reason"))
+        self.assertEqual(self._activity("worker_stop_requested"), [])
+
+        # It lands after the stop: the run is held until someone decides.
+        queue.write_text(json.dumps({"pending": [], "history": []}), encoding="utf-8")
+        self._poll_until_stopped()
+        queue.write_text(undecided, encoding="utf-8")
+        self._wait_for_exit()
+        for _ in range(2):
+            self._poll()
+            self.assertEqual((self.worker["status"], self._block(), self._backups()), ("stalled", None, 0))
+            self.assertEqual(self.state["queue"]["events"]["evt-1"]["status"], "started")
+        denied = {**pending, "status": "resolved", "decision": "deny"}
+        queue.write_text(json.dumps({"pending": [], "history": [denied]}), encoding="utf-8")
+        self._poll()
+        self.assertEqual((self._block()["reason"], self._backups()), ("owner_dirty", 1))
+
+    def test_failed_backup_settles_the_run_without_a_seal(self) -> None:
+        self.config["supervisor"] = self.KINDS["stalled"][0]
+        self._in_progress_run(pushed=False)
+        self._start_hung_owner()
+        self._poll_until_stopped()
+        self._wait_for_exit()
+        refused = worker_workspace.QuarantineOutcome(False, "backup_failed", "disk full")
+        with mock.patch.object(supervisor, "_quarantine_and_preserve_dirty_worktree", return_value=refused) as copy:
+            for _ in range(3):
+                self._poll()
+        self.assertEqual(copy.call_count, 1)
+        self.assertEqual((self.worker["status"], self._block()), ("failed", None))
+        self.assertEqual(self._activity("worker_death_worktree_not_preserved")[0]["reason"], "backup_failed")
+        self.assertFalse(self._lease()[0])
+        self.assertEqual((self.worktree / "late.py").read_text(encoding="utf-8"), "late = 1\n")
+
+    # -- whole supervisor cycles over the state file ----------------------
+
+    def _reload(self, **tick: Any) -> None:
+        """One real cycle from the state file; ``self.state`` is what a restart would read next."""
+        self.state = self._tick(**tick)
+        self.worker = self.state["workers"].get("run-1") or self.worker
+
+    def _hung_owner_on_disk(self) -> Any:
+        self.config["supervisor"] = self.KINDS["stalled"][0]
+        self._in_progress_run(pushed=False)
+        launches = self._launch_spy()
+        self._start_hung_owner()
+        self.worker["last_heartbeat_at"] = self._at(0)
+        runtime_state.save_runtime_state(self.config, self.state)
+        for _ in range(8):
+            self._reload()
+            if self.worker.get("supervisor_stop_reason"):
+                return launches
+        self.fail(f"the hung run was never stopped: {self.worker['status']}")
+
+    def _wrapper_dies_first(self) -> None:
+        os.kill(self.runner.pid, signal.SIGKILL)
+        self.runner.wait()
+        self.assertFalse(supervisor.pid_is_alive(self.runner.pid))
+        self.assertTrue(supervisor.worker_writers_are_alive(self.worker), "the CLI outlived its wrapper")
+
+    def _assert_still_held(self) -> None:
+        self.assertEqual((self.worker["status"], self._block(), self._backups()), ("stalled", None, 0))
+        self.assertEqual(self.state["queue"]["events"]["evt-1"]["status"], "started")
+
+    def test_whole_cycles_seal_a_hung_owner_once_and_launch_it_once(self) -> None:
+        launches = self._hung_owner_on_disk()
+        self._wrapper_dies_first()
+        for _ in range(2):
+            self._reload(ready=True)
+            self._assert_still_held()
+        self._wait_for_exit()
+        self._reload()
+        self.assertEqual((self._block()["reason"], self._block()["source_run_id"]), ("owner_dirty", "run-1"))
+        self.assertEqual((self._backups(), launches), (1, []))
+        # The limit that stopped this run at once would stop its successor as well.
+        self.config["supervisor"] = {"stall_after_seconds": 9000, "hard_inactivity_seconds": 0}
+        for boot in (False, True, False, False, False, False):
+            self._reload(boot=boot, ready=True)
+        self.assertEqual([request.reason for _mode, request in launches], ["owned_in_progress_dispatch"])
+        self.assertEqual(launches[0][1].metadata["workspace_path"], str(self.worktree))
+        self.assertEqual(self._backups(), 1)
+        self.assertEqual((self.worktree / "late.py").read_text(encoding="utf-8"), "late = 1\n")
+
+    # The next two are reproduced here and not fixable in worker_lifecycle.py:
+    # ``reconcile_runtime_on_boot`` settles a stopped run on its wrapper's PID
+    # alone. It has to ask ``exit_is_held`` and leave a held run to the poll.
+    @unittest.expectedFailure
+    def test_boot_leaves_a_stopped_run_whose_cli_outlived_its_wrapper(self) -> None:
+        self._hung_owner_on_disk()
+        self._wrapper_dies_first()
+        self._reload(boot=True)
+        self._assert_still_held()
+
+    @unittest.expectedFailure
+    def test_boot_does_not_seal_a_stopped_run_ahead_of_its_open_decision(self) -> None:
+        self._hung_owner_on_disk()
+        self._wait_for_exit()
+        pending = {"approval_id": "ap-1", "worker_run_id": "run-1", "status": "pending", "created_at": self._at(0)}
+        queue = self.root / "approval_queue.json"
+        queue.write_text(json.dumps({"pending": [pending], "history": []}), encoding="utf-8")
+        real, open_decisions = supervisor.preserve_dead_worker_worktree, []
+
+        def preserve(*args: Any, **kwargs: Any) -> Any:
+            open_decisions.append(len(supervisor.load_approval_state(self.config)["pending"]))
+            return real(*args, **kwargs)
+
+        with mock.patch.object(supervisor, "preserve_dead_worker_worktree", side_effect=preserve):
+            self._reload(boot=True)
+        # The cycle itself denies what a gone wrapper asked for; only then is it settled.
+        self.assertEqual(open_decisions, [0])
+        self.assertEqual(self.worker["last_error"], self.worker["supervisor_stop_reason"])
+
+    # -- runs that were settled without a seal -----------------------------
+
+    def _settled_without_a_seal(self, *, trigger: str | None = "missing_process", run_id: str = "run-1") -> None:
+        """Event settled, two edited files, no seal. ``trigger`` None: nothing was ever saved.
+
+        A seal is skipped when the card named another owner at that moment.
+        """
+        self._in_progress_run()
+        (self.worktree / "README.md").write_text("owner edit\n", encoding="utf-8")
+        (self.worktree / "anchor.txt").write_text("staged edit\n", encoding="utf-8")
+        _git_run(self.worktree, "add", "anchor.txt")
+        (self.worktree / "anchor.txt").write_text("owner edit\n", encoding="utf-8")
+        supervisor.observe_worker_worktree_activity(self.config, self.state, self.worker, self.task)
+        self.worker.update(
+            status="failed", pid=None, exit_code=143, runner_signal=15, runner_status="failed",
+            runner_finished_at=self._at(0), last_event_at=self._at(0),
+            last_error="Worker remained stalled for 759 seconds and was terminated for redispatch.",
+        )
+        Path(self.worker["runner_status_path"]).write_text(
+            json.dumps({"status": "failed", "exit_code": 143, "signal": 15}), encoding="utf-8"
+        )
+        if trigger:
+            elsewhere = {**self.task, "owner": "Codex", "reviewer": "Claude"}
+            self.assertTrue(
+                supervisor.preserve_dead_worker_worktree(
+                    self.config, self.state, {**self.worker, "run_id": run_id}, task=elsewhere, trigger=trigger
+                )
+            )
+        self.assertIsNone(self._block())
+        self.state["queue"]["events"]["evt-1"]["status"] = "failed"
+
+    def _assert_lease_refused_five_times(self) -> None:
+        for _ in range(5):
+            leased, message = self._lease()
+            self.assertFalse(leased)
+            self.assertIn("2 dirty changes", message)
+        self.assertEqual(len(self._activity("dispatch_blocked_worktree_lease_escalated")), 1)
+
+    def test_settled_unsealed_owner_is_refused_five_times_then_recovered_and_dispatched_once(self) -> None:
+        for event_pruned in (False, True):
+            with self.subTest(event_pruned=event_pruned):
+                self.setUp()
+                self._settled_without_a_seal()
+                if event_pruned:
+                    del self.state["queue"]["events"]["evt-1"]
+                self._assert_lease_refused_five_times()
+                backups = self._backups()
+
+                self._poll()
+                self.assertEqual((self._block()["reason"], self._block()["source_run_id"]), ("owner_dirty", "run-1"))
+                self.assertEqual(self.worker["status"], "failed")
+                self.state = json.loads(json.dumps(self.state))
+                supervisor.reconcile_runtime_on_boot(self.config, self.state)
+                for _ in range(3):
+                    self._poll()
+                    self._dispatch_round()
+                self.assertEqual("evt-1" in self.state["queue"]["events"], not event_pruned)
+                self.assertEqual(self._backups(), backups, "what its exit saved is not saved again")
+                self.assertEqual(self._queued(), [("claude", "owned_in_progress_dispatch")])
+                self._assert_owner_alone_can_resume()
+
+    def test_incident_without_an_exit_backup_stays_refused_and_names_the_gap(self) -> None:
+        """DEV-FIX-566894C65FA2F9DD as found: its only copy came later, from a refused lease."""
+        self._settled_without_a_seal(trigger=None)
+        self._assert_lease_refused_five_times()
+        self.assertEqual(self._backups(), 1)
+        for _ in range(3):
+            self._poll()
+        self.assertEqual(self.worker["handoff_recovery_refusal"], "exit_backup_missing")
+        self.assertEqual(
+            [entry["reason"] for entry in self._activity("worker_handoff_recovery_refused")], ["exit_backup_missing"]
+        )
+        self.assertEqual((self._block(), self._backups()), (None, 1))
+        self.assertFalse(self._lease()[0])
+        self.assertEqual((self.worktree / "README.md").read_text(encoding="utf-8"), "owner edit\n")
+
+    def _settled_on_disk(self, *, trigger: str | None, event_pruned: bool = False) -> Any:
+        self._settled_without_a_seal(trigger=trigger)
+        launches = self._launch_spy()
+        if event_pruned:
+            (self.root / "event_queue.jsonl").write_text("", encoding="utf-8")
+            del self.state["queue"]["events"]["evt-1"]
+        runtime_state.save_runtime_state(self.config, self.state)
+        return launches
+
+    def _assert_recovered_and_launched_once(self, launches: Any) -> None:
+        self.assertEqual([request.reason for _mode, request in launches], ["owned_in_progress_dispatch"])
+        self.assertEqual(launches[0][1].metadata["workspace_path"], str(self.worktree))
+        self.assertEqual((self._block()["source_run_id"], self._backups()), ("run-1", 1))
+
+    def _assert_left_alone(self, launches: Any) -> None:
+        self.assertEqual((self._block(), launches), (None, []))
+        self.assertEqual(
+            [entry["reason"] for entry in self._activity("worker_handoff_recovery_refused")], ["exit_backup_missing"]
+        )
+
+    def test_whole_cycles_judge_a_settled_run_from_the_state_file(self) -> None:
+        for trigger, event_pruned in product(("missing_process", None), (False, True)):
+            with self.subTest(trigger=trigger, event_pruned=event_pruned):
+                self.setUp()
+                launches = self._settled_on_disk(trigger=trigger, event_pruned=event_pruned)
+                for _ in range(3):
+                    self._reload(ready=True)
+                if trigger:
+                    self._assert_recovered_and_launched_once(launches)
+                else:
+                    self._assert_left_alone(launches)
+
+    # Reproduced here and not fixable in worker_lifecycle.py: boot seals any failed
+    # owner run it finds, whoever wrote the checkout. That is the poll's to judge.
+    @unittest.expectedFailure
+    def test_boot_does_not_seal_a_settled_run_without_proof(self) -> None:
+        launches = self._settled_on_disk(trigger=None)
+        self._reload(boot=True, ready=True)
+        self._assert_left_alone(launches)
+
+    # Reproduced here and not fixable in worker_lifecycle.py: the state read after a
+    # scan drops the settled run, so with ``events.enqueue_runtime_events`` on (off by
+    # default) no poll ever judges it. ``load_runtime_state`` has to keep it.
+    @unittest.expectedFailure
+    def test_whole_cycles_with_a_rescan_recover_a_settled_run(self) -> None:
+        launches = self._settled_on_disk(trigger="missing_process")
+        for _ in range(3):
+            self._reload(ready=True, rescan=True)
+        self._assert_recovered_and_launched_once(launches)
+
+    def test_a_proven_deletion_is_recovered(self) -> None:
+        self._settled_without_a_seal(trigger=None)
+        (self.worktree / "README.md").unlink()
+        supervisor.preserve_dead_worker_worktree(
+            self.config, self.state, self.worker,
+            task={**self.task, "owner": "Codex", "reviewer": "Claude"}, trigger="runner_failed",
+        )
+        self._poll()
+        self.assertEqual((self._block() or {}).get("source_run_id"), "run-1", self.worker.get("handoff_recovery_refusal"))
+
+    def test_settled_run_without_proof_keeps_its_checkout_and_names_what_is_missing(self) -> None:
+        def same_second_swap() -> None:
+            """Same length, same mtime: no timestamp or count tells it from the run's own bytes."""
+            place = self.worktree / "README.md"
+            before = place.stat()
+            place.write_text("other edit\n", encoding="utf-8")
+            os.utime(place, ns=(before.st_atime_ns, before.st_mtime_ns))
+            self.assertEqual((place.stat().st_size, place.stat().st_mtime_ns), (before.st_size, before.st_mtime_ns))
+
+        def restage() -> None:
+            blob = subprocess.run(
+                ["git", "hash-object", "-w", "--stdin"], cwd=self.worktree, input=b"another index\n",
+                capture_output=True, check=True,
+            ).stdout.decode().strip()
+            _git_run(self.worktree, "update-index", "--cacheinfo", f"100644,{blob},anchor.txt")
+
+        def backup() -> Path:
+            return next((self.root / ".orchestrator" / "worktree-dirt-backups").iterdir())
+
+        def damage() -> None:
+            (backup() / "unstaged.patch").write_bytes(b"")
+
+        def edit_manifest() -> None:
+            """The saved record is rewritten to describe the new bytes."""
+            same_second_swap()
+            text = (backup() / "manifest.json").read_text(encoding="utf-8")
+            old, new = (hashlib.sha256(data).hexdigest() for data in (b"owner edit\n", b"other edit\n"))
+            (backup() / "manifest.json").write_text(text.replace(old, new), encoding="utf-8")
+
+        def pending() -> None:
+            approval = {"approval_id": "ap-1", "task_id": self.TASK_ID, "status": "pending"}
+            (self.root / "approval_queue.json").write_text(json.dumps({"pending": [approval], "history": []}), encoding="utf-8")
+
+        def other_run(**fields: Any) -> None:
+            self.state["workers"]["run-2"] = {
+                **json.loads(json.dumps(self.worker)), "run_id": "run-2", "queue_event_id": "evt-2",
+                "handoff_recovery_judged": True, **fields,
+            }
+
+        def in_flight() -> None:
+            sleeper = subprocess.Popen(["sleep", "300"], start_new_session=True)
+            self.addCleanup(lambda: (sleeper.kill(), sleeper.wait()))
+            other_run(
+                started_at=self._at(-900), status="waiting_approval", child_pid=sleeper.pid,
+                runner_status_path=None, runner_status=None, exit_code=None, runner_signal=None,
+            )
+
+        def clean() -> None:
+            _git_run(self.worktree, "reset", "--quiet", "--hard")
+
+        metadata = lambda: self.worker["request_snapshot"]["metadata"]  # noqa: E731
+        lease = lambda: self.state["worker_worktrees"]["leases"][self.TASK_ID]  # noqa: E731
+        nothing = lambda: None  # noqa: E731
+        saved_late = {"trigger": "boot_handoff_recovery"}
+        # None: not this owner's open work at all, so nothing is judged.
+        cases = {
+            ("another owner", None): lambda: self._set_task(owner="Codex", reviewer="Claude"),
+            ("reviewer run", None): lambda: self.worker["request_snapshot"].update(reason="review_ready_dispatch"),
+            ("card closed", None): lambda: self._set_task(status="blocked"),
+            ("dispatched for another owner", "owner_moved_since_dispatch"): lambda: metadata()["task"].update(owner="Codex"),
+            ("writer alive", "writer_alive"): lambda: self.worker.update(child_pid=os.getpid()),
+            ("approval pending", "pending_approval"): pending,
+            ("event moved", "queue_event_moved"): lambda: self.state["queue"]["events"]["evt-1"].update(run_id="run-9", lease_owner="run-9"),
+            ("newer owner run", None): lambda: other_run(started_at=self._at(5)),
+            ("owner run without a start", "newer_owner_run"): lambda: other_run(started_at=None),
+            ("run in flight", "another_run_in_flight"): in_flight,
+            ("no dispatch metadata", "dispatch_workspace_mismatch"): lambda: metadata().pop("workspace_path"),
+            ("another branch dispatched", "dispatch_workspace_mismatch"): lambda: metadata().update(workspace_branch="task/OTHER"),
+            ("lease gone", "lease_record_missing"): lambda: self.state["worker_worktrees"]["leases"].clear(),
+            ("leased again since", "lease_is_not_this_run"): lambda: lease().update(last_queue_event_id="evt-2"),
+            ("protection added", "protected_policy_drift"): lambda: self._set_task(protected_paths=["guarded/zone"]),
+            ("protection unreadable", "protected_policy_invalid"): lambda: metadata().update(protected_paths="guarded"),
+            ("branch moved", "checkout_unverified:wrong_branch"): lambda: _git_run(self.worktree, "checkout", "--quiet", "-b", "other"),
+            ("nothing left", "nothing_unsaved"): clean,
+            ("never saved", "exit_backup_missing", ("trigger", None)): nothing,
+            ("saved after it was settled", "exit_backup_missing", *saved_late.items()): nothing,
+            ("saved by a refused lease", "exit_backup_missing", ("trigger", "lease_refused_dirty_worktree")): nothing,
+            ("saved for another run", "exit_backup_missing", ("run_id", "run-2")): nothing,
+            ("backup damaged", "exit_backup_damaged"): damage,
+            ("backup rewritten", "exit_backup_damaged"): edit_manifest,
+            ("backup incomplete", "exit_backup_damaged"): lambda: (backup() / "backup_checksums.sha256").unlink(),
+            ("head moved", "changed_since_backup:head_sha"): lambda: _git_run(self.worktree, "commit", "--quiet", "-m", "later"),
+            ("file added", "changed_since_backup:new.py"): lambda: (self.worktree / "new.py").touch(),
+            ("file reverted", "changed_since_backup:README.md"): lambda: _git_run(self.worktree, "checkout", "--", "README.md"),
+            ("file deleted", "changed_since_backup:README.md"): lambda: (self.worktree / "README.md").unlink(),
+            ("same-second swap", "changed_since_backup:README.md"): same_second_swap,
+            ("index swapped", "changed_since_backup:staged.patch"): restage,
+            ("made executable", "changed_since_backup:unstaged.patch"): lambda: (self.worktree / "README.md").chmod(0o755),
+        }
+        passing = {"writer_alive", "pending_approval", "another_run_in_flight"}
+        for (name, refusal, *saved), change in cases.items():
+            with self.subTest(case=name):
+                self.setUp()
+                self._settled_without_a_seal(**dict(saved))
+                change()
+                status = _git_run(self.worktree, "status", "--porcelain")
+                board, backups = self.status_file.read_bytes(), self._backups()
+                for _ in range(2):
+                    self._poll()
+                self.assertEqual(self.worker.get("handoff_recovery_refusal"), refusal)
+                self.assertEqual((self.worker["status"], self._block(), self._backups()), ("failed", None, backups))
+                logged = [entry["reason"] for entry in self._activity("worker_handoff_recovery_refused")]
+                self.assertEqual(logged, [] if refusal in {None, "nothing_unsaved"} else [refusal])
+                self.assertEqual(_git_run(self.worktree, "status", "--porcelain"), status)
+                self.assertEqual(self.status_file.read_bytes(), board)
+                self.assertEqual(bool(self.worker.get("handoff_recovery_judged")), refusal is not None and refusal not in passing)
+
+    def test_recovery_waits_for_the_last_writer_and_then_seals(self) -> None:
+        self._settled_without_a_seal()
+        self.worker["child_pid"] = os.getpid()
+        self._poll()
+        self.assertIsNone(self._block())
+        self.worker["child_pid"] = None
+        self._poll()
+        self.assertEqual(self._block()["source_run_id"], "run-1")
+        self.assertIsNone(self.worker["handoff_recovery_refusal"])
 
 
 class DispatchFailureDecisionTests(unittest.TestCase):
