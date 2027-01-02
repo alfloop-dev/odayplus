@@ -17,8 +17,9 @@ ServiceFactory = Callable[[dict[str, Any] | None, str], Any]
 ServiceExporter = Callable[[Any], dict[str, Any]]
 AfterSave = Callable[[Any, str], None]
 
-# How often a concurrent read loads its rows again after a command of the same
-# tenant committed in between, before it excludes commands for one load.
+# How many times a concurrent read loads its rows, the first time included, and
+# finds that a command of the same tenant committed meanwhile, before it excludes
+# commands for one last load.
 _READ_LOADS = 3
 
 
